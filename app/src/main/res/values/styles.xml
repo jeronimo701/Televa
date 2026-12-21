@@ -1,0 +1,14 @@
+<resources>
+    <style name="EvaTvTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#141415</item>
+        <item name="android:colorAccent">#B5CAFF</item>
+        <item name="android:colorBackgroundFloating">#222735</item>
+        <item name="android:alertDialogTheme">@style/EvaTvDialog</item>
+    </style>
+    <style name="EvaTvDialog" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#B5CAFF</item>
+        <item name="android:colorBackgroundFloating">#222735</item>
+        <item name="android:textColorPrimary">#FFFFFF</item>
+        <item name="android:textColorSecondary">#D4D9E5</item>
+    </style>
+</resources>

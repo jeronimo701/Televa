@@ -1,0 +1,36 @@
+Televa optional software audio decoder
+====================================
+
+This application uses FFmpeg 6.1.7 under the GNU Lesser General Public
+License version 2.1 or later. FFmpeg copyright (c) the FFmpeg developers.
+The LGPL license text is included with this notice.
+https://ffmpeg.org/
+
+The FFmpeg binaries are separate, dynamically linked shared libraries:
+libavcodec.so, libavutil.so and libswresample.so. No GPL/nonfree options,
+video decoders, external codec libraries or network support were enabled.
+Only the MPEG Audio Layer II (MP2) decoder was enabled.
+
+The complete corresponding FFmpeg source is the unmodified signed release:
+https://ffmpeg.org/releases/ffmpeg-6.1.7.tar.xz
+SHA-256: bda602e66efa78163a8c6d3280b984f75e680d6fe4d521761fa8d72c816e2e08
+https://ffmpeg.org/releases/ffmpeg-6.1.7.tar.xz.asc
+FFmpeg release PGP key: FCF986EA15E6E293A5644F10B4322F04D67658D8
+An official mirror: https://github.com/FFmpeg/FFmpeg/tree/n6.1.7
+
+The build script included alongside this notice reproduces the libraries with
+Android NDK r28c (28.2.13676358) and API 24. It includes all configuration flags;
+FFmpeg itself is unmodified. Call build-mp2.sh with the unpacked source,
+the NDK directory and each intended ABI. The JNI wrapper is included here and
+is from AndroidX Media3 1.5.1, Apache License 2.0:
+https://github.com/androidx/media/tree/1.5.1/libraries/decoder_ffmpeg
+Televa narrowed the Java wrapper's codec map and renderer to MP2 only.
+
+To use a modified compatible FFmpeg, rebuild the three FFmpeg shared libraries
+with the same Android ABI, SONAMEs and compatible exported interfaces. Replace
+the corresponding entries under lib/<abi>/ in a copy of the APK, align it
+with Android SDK zipalign -P 16, sign it with your own Android installer key,
+then install that signed copy (the original package must be uninstalled first
+if the signing key differs). The JNI wrapper does not need recompiling if the
+library ABI remains compatible. You may reverse engineer the combined work as
+necessary to debug modifications to the LGPL libraries.
