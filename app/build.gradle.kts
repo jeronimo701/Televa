@@ -48,8 +48,8 @@ android {
         manifestPlaceholders["televaOwnLabel"] = if (televaPreview) "Телева" else if (televaTest) "Телева TEST 29" else "Своё ТВ"
         minSdk = 24
         targetSdk = 34
-        versionCode = if (televaPreview) 67 else when (televaUpdateQa) { "true" -> 23; "same" -> 24; else -> if (televaTest) 66 else 68 }
-        versionName = if (televaPreview) "0.2.1-preview29" else when (televaUpdateQa) { "true" -> "0.1.22"; "same" -> "0.1.23"; else -> if (televaTest) "0.2.0-test29" else "0.2.1" }
+        versionCode = if (televaPreview) 69 else when (televaUpdateQa) { "true" -> 23; "same" -> 24; else -> if (televaTest) 66 else 70 }
+        versionName = if (televaPreview) "0.2.1-preview30" else when (televaUpdateQa) { "true" -> "0.1.22"; "same" -> "0.1.23"; else -> if (televaTest) "0.2.0-test29" else "0.2.2" }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

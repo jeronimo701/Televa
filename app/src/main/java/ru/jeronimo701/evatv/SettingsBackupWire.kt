@@ -7,10 +7,10 @@ import java.io.DataOutputStream
 internal object SettingsBackupWire {
     private val bools=setOf("archive_resume","channel_fullscreen","compact_channel_numbers","custom","epg_square",
         "grid_layout","guide_fallback","guide_source_shape_v2","minimize_instead_of_exit","playlist_fork","remote_channels",
-        "reverse_live_vertical",SubtitlePreference.KEY,GuideProgrammePreviewPreference.KEY,"backup_offline_restore","guide_restore_offline","show_favorites","show_recent","show_screen_remote","zoom_video")
+        "reverse_live_vertical",AfrPreference.KEY,SubtitlePreference.KEY,GuideProgrammePreviewPreference.KEY,"backup_offline_restore","guide_restore_offline","show_favorites","show_recent","show_screen_remote","zoom_video")
     private val ints=setOf("card_density","control_mode","guide_choice","guide_days","guide_last_manual","guide_last_televa",
         "launcher_icon","launcher_name","numbers","playback_panel_opacity","playlist_refresh_hours","remote_scheme")
-    private val strings=setOf(ChannelAspectPreferences.KEY,"channel_merge_suffixes","epg","epg_extra_urls","imported_content_id","named_playlist_id",
+    private val strings=setOf(ChannelAspectPreferences.KEY,ChannelGainPreferences.KEY,"channel_merge_suffixes","epg","epg_extra_urls","imported_content_id","named_playlist_id",
         "named_playlists","playback_panel_style","playlist","recents","palette_grid","palette_shelves")
     private val profile=Regex("(?:standard|upstream|custom-[a-f0-9]{32}|imported(?:-[a-zA-Z0-9-]{1,80})?)")
     private val panel=Regex("playback_panel_(standard|split|dock)_(size|left|right|gap|outline)")
@@ -38,7 +38,7 @@ internal object SettingsBackupWire {
         }
     }
     fun tag(value:Any)=when(value){is Boolean->1;is Int->2;is String->3;is Set<*>->4;else->0}
-    fun allowed(key:String,value:Any):Boolean=expected(key)==tag(value)&&(key!=ChannelAspectPreferences.KEY||ChannelAspectPreferences.valid(value as String))
+    fun allowed(key:String,value:Any):Boolean=expected(key)==tag(value)&&(key!=ChannelAspectPreferences.KEY||ChannelAspectPreferences.valid(value as String))&&(key!=ChannelGainPreferences.KEY||ChannelGainPreferences.valid(value as String))
     private fun sizeOf(key:String,value:Any):Long=key.length.toLong()*3+when(value){
         is String->value.length.toLong()*3
         is Set<*>->value.sumOf{(it as String).length.toLong()*3+4}

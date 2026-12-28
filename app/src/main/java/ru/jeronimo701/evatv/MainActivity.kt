@@ -882,6 +882,30 @@ class MainActivity : Activity() {
         return "$safe · $type"
     }
     private var playingAspectKey:String?=null
+    private val channelGain=ChannelGainAudioProcessor()
+    private var outputAudioConfig:androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig?=null
+    private fun gainDb()=ChannelGainPreferences.get(cfg.getString(ChannelGainPreferences.KEY,"").orEmpty(),playingAspectKey)
+    private fun saveChannelGain(key:String,db:Int):Boolean {
+        if(key!=playingAspectKey)return false
+        val encoded=ChannelGainPreferences.withGain(cfg.getString(ChannelGainPreferences.KEY,"").orEmpty(),key,db)
+            ?:run{toast("Достигнут предел сохранённых настроек громкости",NoticeTone.ERROR);return false}
+        cfg.edit().putString(ChannelGainPreferences.KEY,encoded).apply();channelGain.setGain(db)
+        return true
+    }
+    private fun channelGainStatus():String{
+        val db=gainDb();val label=ChannelGainPreferences.label(db)
+        if(db==0)return "Громкость канала: $label · без изменений"
+        val out=outputAudioConfig
+        val detail=when{
+            out!=null&&(out.encoding!=androidx.media3.common.C.ENCODING_PCM_16BIT||out.offload||out.tunneling)->"прямой аудиовыход · коррекция недоступна"
+            channelGain.pcmSeen->"PCM · ограничитель пиков"
+            else->"ожидание PCM; прямой выход не изменяется"
+        }
+        return "Громкость канала: $label · $detail"+if(ChannelGainPreferences.strongBoost(db))" · возможны искажения" else ""
+    }
+    private fun afrEnabled()=cfg.getBoolean(AfrPreference.KEY,AfrPreference.DEFAULT)
+    private val afrController by lazy { WindowAfrController(this,main){afrEnabled()&&allowPlay&&playerFullscreen&&playing!=null&&!isDestroyed} }
+
     private fun currentAspectMode():ChannelAspectMode =
         ChannelAspectPreferences.get(cfg.getString(ChannelAspectPreferences.KEY,"").orEmpty(),playingAspectKey)
     private fun applyChannelAspect(){
@@ -1111,9 +1135,10 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         appUpdates.resume()
+        afrController.refresh(gotFrame)
         if(portal?.isOpen()==false)stopLan()
     }
-    override fun onPause() { cancelHiddenSeek();appUpdates.pause();clearChannelNumber(); super.onPause() }
+    override fun onPause() { afrController.release();cancelHiddenSeek();appUpdates.pause();clearChannelNumber(); super.onPause() }
 
     @Suppress("DEPRECATION")
     private fun applyImmersive() {
@@ -1157,6 +1182,7 @@ class MainActivity : Activity() {
         videoClock?.visibility=if(playerFullscreen&&menu)View.VISIBLE else View.GONE
     }
     override fun onStop() {
+        afrController.release()
         cancelHiddenSeek();hiddenHeldKeys.clear()
         lastExitBackAt=0L
         removePhoneRemote()
@@ -1178,6 +1204,7 @@ class MainActivity : Activity() {
         super.onStop()
     }
     override fun onDestroy() {
+        afrController.release()
         cancelHiddenSeek();hiddenHeldKeys.clear()
         appUpdates.close()
         liveStartProbes.shutdownNow()
@@ -1371,6 +1398,7 @@ class MainActivity : Activity() {
         cancelHiddenSeek()
         if(on&&playerFullscreen&&playbackPanel!=null)hideCustomControls()
         playerFullscreen=on
+        if(!on)afrController.release()
         lastExitBackAt=0L
         if(on){
             (video.parent as? ViewGroup)?.removeView(video)
@@ -1427,6 +1455,7 @@ class MainActivity : Activity() {
             syncPhoneRemote(true)
             syncFullscreenArchiveActions()
             if(channelRemote()&&!archive)video.hideController() else video.showController()
+            afrController.refresh(gotFrame)
         } else {
             val category=grid?.currentCategoryKey()
             val previous=playing
@@ -1492,6 +1521,7 @@ class MainActivity : Activity() {
     }
 
     private fun stopInlinePlayback(restoreFocus:Boolean=true){
+        afrController.release()
         cancelHiddenSeek()
         val c=playing?:return
         saveArchivePosition()
@@ -1501,6 +1531,7 @@ class MainActivity : Activity() {
         stopLiveRecovery();liveRecovery.reset()
         livePause=null
         playing=null;playingProfile=null;playingAspectKey=null;archive=false;playingArchiveProgramme=null;archiveBookmarkKey=null
+        channelGain.selectSource(0);outputAudioConfig=null
         archiveStartMs=0;sources=emptyList();activeSource=0;gotFrame=false
         player?.let{it.stop();it.setAudioAttributes(playbackAudio,false)}
         syncPlaybackScreenOn()
@@ -1721,6 +1752,33 @@ class MainActivity : Activity() {
         }else showRemoteChannels(channels,"Недавние каналы",RemoteDock.BOTTOM,"recent",quickRecent=true)
     }
 
+    private fun showChannelGainPicker(){
+        val key=playingAspectKey?:return
+        val chosen=gainDb()
+        val body=vbox().apply{setPadding(px(8),px(4),px(8),px(8))}
+        body.addView(text("Громкость сохраняется для этого канала и всех его потоков. 0 дБ — без изменения. Усиление +15/+20 дБ может заметно изменить динамику и вызвать искажения. Только декодированный PCM; прямой цифровой выход не меняется.",14f))
+        val choices=ArrayList<Button>()
+        ChannelGainPreferences.options.chunked(4).forEach{ group ->
+            val row=hrow()
+            group.forEachIndexed{i,db->
+                val label=ChannelGainPreferences.label(db)
+                val b=button(if(db==chosen)"✓ $label" else label){
+                    if(saveChannelGain(key,db)){remoteDialog?.dismiss();showPlayerOptions()}
+                }.apply{id=View.generateViewId();minWidth=0;minimumWidth=0;setPadding(px(4),px(4),px(4),px(4));isSelected=db==chosen}
+                if(i>0){b.nextFocusLeftId=choices.last().id;choices.last().nextFocusRightId=b.id}
+                row.addView(b,LinearLayout.LayoutParams(0,-2,1f).apply{if(i>0)marginStart=px(4)});choices.add(b)
+            }
+            body.addView(row,LinearLayout.LayoutParams(-1,-2).apply{topMargin=px(6)})
+        }
+        choices.forEachIndexed{i,b->if(i>=4)b.nextFocusUpId=choices[i-4].id;if(i+4<choices.size)b.nextFocusDownId=choices[i+4].id else if(i<12&&choices.size>12)b.nextFocusDownId=choices.last().id}
+        val available=fullscreenRoot?.height?.takeIf{it>0}?:resources.displayMetrics.heightPixels
+        val limit=(available-px(66)).coerceAtLeast(px(104))
+        val scroll=object:ScrollView(this){override fun onMeasure(w:Int,h:Int){val max=View.MeasureSpec.getSize(h);super.onMeasure(w,View.MeasureSpec.makeMeasureSpec(if(View.MeasureSpec.getMode(h)==View.MeasureSpec.UNSPECIFIED)limit else minOf(max,limit),View.MeasureSpec.AT_MOST))}}.apply{isFocusable=false;addView(body)}
+        val dlg=remoteModal("Громкость канала",scroll,dock=RemoteDock.BOTTOM,onBack=::showPlayerOptions)
+        val selected=choices[ChannelGainPreferences.options.indexOf(chosen).coerceAtLeast(0)]
+        selected.post{if(dlg.isShowing&&!usesTouch()){selected.requestFocusFromTouch();selected.requestFocus()}}
+    }
+
     private fun showPlayerOptions(){
         if(playing==null)return
         val content=vbox().apply{setPadding(px(10),px(2),px(10),px(10))}
@@ -1732,6 +1790,7 @@ class MainActivity : Activity() {
         content.addView(modes,LinearLayout.LayoutParams(-1,-2))
         var syncModes:()->Unit={}
         var streamPicker:Button?=null
+        var gainPicker:Button?=null
         fun setScale(zoom:Boolean) {
             cfg.edit().putBoolean("zoom_video",zoom).apply()
             video.resizeMode=if(zoom)AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
@@ -1782,7 +1841,13 @@ class MainActivity : Activity() {
                 b.isSelected=chosen==mode
                 b.text=if(b.isSelected)"✓  "+mode.label else mode.label
             }
-            streamPicker?.nextFocusUpId=aspectButtons[chosen.ordinal].id
+            gainPicker?.nextFocusUpId=aspectButtons[chosen.ordinal].id
+        }
+        syncAspect()
+        gainPicker=button("Громкость канала: "+ChannelGainPreferences.label(gainDb())){showChannelGainPicker()}.apply{
+            id=View.generateViewId();minWidth=0;minimumWidth=0
+            aspectButtons.forEach{it.nextFocusDownId=id}
+            content.addView(this,LinearLayout.LayoutParams(-1,-2).apply{topMargin=px(8)})
         }
         syncAspect()
         val currentStream=text("",14f).apply{setLineSpacing(px(3).toFloat(),1f)}
@@ -1799,7 +1864,8 @@ class MainActivity : Activity() {
         if(sources.isNotEmpty()){
             val select=button("Выбрать поток"){showRemoteStreams(RemoteDock.BOTTOM,onBack=::showPlayerOptions)}
             select.id=View.generateViewId()
-            aspectButtons.forEach{it.nextFocusDownId=select.id}
+            gainPicker?.nextFocusDownId=select.id
+            gainPicker?.let{select.nextFocusUpId=it.id}
             streamPicker=select
             syncModes();syncAspect()
             content.addView(select,LinearLayout.LayoutParams(-1,-2).apply{topMargin=px(8)})
@@ -1849,7 +1915,7 @@ class MainActivity : Activity() {
                     bufferMs=p?.takeIf{it.playbackState!=Player.STATE_IDLE}?.totalBufferedDuration,
                     declaredAudio=declaredAudio,audioDeclared=audioGroups.isNotEmpty(),audioSupported=audioSupported
                 )
-                val updated=(details+listOf("Декодер: "+(videoDecoderInfo?:"не определён"))+video.outputDiagnostics(playerFullscreen)).joinToString("\n")
+                val updated=(details+listOf("Декодер: "+(videoDecoderInfo?:"не определён"),channelGainStatus())+video.outputDiagnostics(playerFullscreen)+(if(afrEnabled())listOf(afrController.status())else emptyList())).joinToString("\n")
                 if(currentStream.text.toString()!=updated)currentStream.text=updated
                 main.postDelayed(this,1_150L)
             }
@@ -3603,6 +3669,12 @@ class MainActivity : Activity() {
         }
         styleToggle(subtitles)
         settingsRow(playbackCard,40){addView(subtitles)}
+        val afrToggle=CheckBox(this).apply{text="Авточастота кадров (AFR)";isChecked=afrEnabled()}
+        styleToggle(afrToggle)
+        settingsRow(playbackCard,50){
+            addView(afrToggle)
+            addView(settingLabel("Только полноэкранный просмотр. Подбирает совместимую частоту дисплея по устойчивой частоте кадров; при переключении возможен краткий чёрный экран. Если режим не поддерживается, ничего не меняется."))
+        }
         val days=listOf(0,3,7)
         val spinner=remoteReadySpinner("Обновление телепрограммы").apply{
             adapter=spinnerLabels(listOf("Только вручную","Каждые 3 дня","Раз в неделю"))
@@ -4206,6 +4278,7 @@ class MainActivity : Activity() {
         watchBool(minimizeInsteadOfExit,"minimize_instead_of_exit",false)
         watchBool(rememberArchive,"archive_resume",archiveResumeEnabled())
         watchBool(subtitles,"subtitles_enabled",SubtitlePreference.DEFAULT_ENABLED){applySubtitlePreference()}
+        watchBool(afrToggle,AfrPreference.KEY,AfrPreference.DEFAULT){afrController.refresh(gotFrame)}
         watchBool(programmePreviewToggle,GuideProgrammePreviewPreference.KEY,GuideProgrammePreviewPreference.DEFAULT_ENABLED){
             lastGuideProgrammePreview=0L
             refreshNowNext?.invoke()
@@ -5130,12 +5203,13 @@ class MainActivity : Activity() {
         livePause=null
         playbackPanel?.cancelTimelinePreview()
         activeSource=i; archiveBlocked=false; val token=++playbackEpoch;gotFrame=false
+        afrController.sourceChanged();channelGain.selectSource(gainDb());outputAudioConfig=null
         liveFastAttempt=fastLiveStartup&&!archive&&sources.size>1
         val beganAt=SystemClock.elapsedRealtime()
         if(!archive){liveRecovery.begin(beganAt);setLiveStatus("Загрузка…")}
         val p=player?:ExoPlayer.Builder(
             this,
-            androidx.media3.exoplayer.DefaultRenderersFactory(this).setExtensionRendererMode(
+            TelevaGainRenderers(this,channelGain).setExtensionRendererMode(
                 androidx.media3.exoplayer.DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
             )
         ).setMediaSourceFactory(
@@ -5157,14 +5231,22 @@ class MainActivity : Activity() {
                 override fun onVideoDecoderInitialized(eventTime:androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,decoderName:String,initializedTimestampMs:Long,initializationDurationMs:Long){
                     if(player===ex)videoDecoderInfo=describeVideoDecoder(decoderName)
                 }
+                override fun onAudioTrackInitialized(eventTime:androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,audioTrackConfig:androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig){
+                    if(player===ex)outputAudioConfig=audioTrackConfig
+                }
+                override fun onAudioTrackReleased(eventTime:androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,audioTrackConfig:androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig){
+                    if(player===ex&&outputAudioConfig===audioTrackConfig)outputAudioConfig=null
+                }
                 override fun onVideoDecoderReleased(eventTime:androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,decoderName:String){
                     if(player===ex)videoDecoderInfo=null
                 }
             })
+            ex.setVideoFrameMetadataListener { presentationTimeUs,_,_,_->afrController.frame(presentationTimeUs) }
             applySubtitlePreference(ex)
             player=ex;applyChannelAspect();video.player=ex
             ex.addListener(object:Player.Listener {
                 override fun onPlayerError(error:PlaybackException){
+                    if(player===ex)afrController.release()
                     if(player===ex&&error.errorCode in listOf(PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
                         PlaybackException.ERROR_CODE_DECODING_FAILED,PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED))
                         video.fallbackAfterDecoderError(ex)
@@ -5187,6 +5269,7 @@ class MainActivity : Activity() {
                 override fun onRenderedFirstFrame(){
                     if(player!==ex)return
                     gotFrame=true
+                    afrController.refresh(true)
                     if(!archive)setLiveStatus(null)
                     val c=playing ?: return
                     rememberWorkingLiveSource()
@@ -5303,6 +5386,7 @@ class MainActivity : Activity() {
     }
     private fun failSource(token:Int,permanent:Boolean=false){
         if(token!=playbackEpoch||isDestroyed||!allowPlay||livePause!=null||playing==null)return
+        afrController.release()
         val live=player?.let{!archive&&liveCandidate(it)}==true
         if(live&&sources.isNotEmpty()){
             stopLiveRecovery(clear=false)

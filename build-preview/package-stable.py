@@ -10,7 +10,7 @@ for directory in ('runtime','compiler','r8'):
  expected={n:h for h,n in (line.split() for line in (root/'build-preview'/f'{directory}-sha256.txt').read_text(encoding='utf8').splitlines() if line.strip())}
  actual={f.name:hashlib.sha256(f.read_bytes()).hexdigest() for f in (tool/directory).iterdir() if f.is_file()}
  assert actual==expected, f'{directory} dependency checksum or file set mismatch'
-print('PASS all runtime/compiler/R8 artifacts pinned against published manifests',flush=True)
+print('PASS pinned Preview29 runtime/compiler/R8 artifact hashes',flush=True)
 B=Path(os.environ['ANDROID_BUILD_TOOLCHAIN']).resolve(); platform=Path(os.environ['TELEVA_ANDROID_JAR']).resolve()
 G=tool/'compiler'; JAVA='java'
 def run(*a): print('RUN',*map(str,a[:3]),flush=True);subprocess.run(list(map(str,a)),check=True)
@@ -73,7 +73,7 @@ for a in assets+[root/'app/src/main/assets']:
    dst=assetdir/rel;dst.parent.mkdir(parents=True,exist_ok=True)
    if dst.exists() and dst.read_bytes()!=f.read_bytes():raise RuntimeError('Asset conflict '+str(rel))
    shutil.copy(f,dst)
-cmd=[B/('aapt2.exe' if os.name=='nt' else 'aapt2'),'link','-I',platform,'--manifest',mfile,'--custom-package',namespace,'--extra-packages',':'.join(sorted(packages)),'--java',out/'java','--auto-add-overlay','--proguard',out/'aapt-proguard.txt','--min-sdk-version','24','--target-sdk-version','34','--version-code','68','--version-name','0.2.1','-A',assetdir,'-o',out/'base.apk']
+cmd=[B/('aapt2.exe' if os.name=='nt' else 'aapt2'),'link','-I',platform,'--manifest',mfile,'--custom-package',namespace,'--extra-packages',':'.join(sorted(packages)),'--java',out/'java','--auto-add-overlay','--proguard',out/'aapt-proguard.txt','--min-sdk-version','24','--target-sdk-version','34','--version-code','70','--version-name','0.2.2','-A',assetdir,'-o',out/'base.apk']
 for f in compiled:cmd+=['-R',f]
 run(*cmd)
 cp=os.pathsep.join(map(str,[platform]+jars+[out/'classes']))
@@ -83,6 +83,17 @@ run(JAVA,'-Xmx1500m','-cp',f'{G}/*','org.jetbrains.kotlin.cli.jvm.K2JVMCompiler'
 appjar=out/'app.jar'
 with ZipFile(appjar,'w',ZIP_DEFLATED) as z:
  for f in (out/'classes').rglob('*.class'):z.write(f,f.relative_to(out/'classes'))
+# Compile and execute all actual host tests before the expensive final R8 release step.
+import re
+G=tool/'compiler';testdir=out/'testclasses';testdir.mkdir(exist_ok=True)
+cp_test=os.pathsep.join(map(str,[platform,*jars,out/'classes',G/'junit-4.13.2.jar',G/'hamcrest-core-1.3.jar',testdir]))
+kt_tests=sorted((root/'app/src/test/java').rglob('*.kt'));java_tests=sorted((root/'app/src/test/java').rglob('*.java'))
+run(JAVA,'-Xmx1200m','-cp',f'{G}/*','org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-reflect','-no-stdlib','-jvm-target','17','-classpath',cp_test,'-Xfriend-paths='+str(out/'classes'),'-d',testdir,*kt_tests)
+if java_tests:run(JAVA,'-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-source','17','-target','17','-cp',cp_test,'-d',testdir,*java_tests)
+classes=[re.search(r'^package\s+([\w.]+)',f.read_text(encoding='utf8'),re.M).group(1)+'.'+f.stem for f in [*kt_tests,*java_tests]]
+os.chdir(root);os.environ['TELEVA_STARTER']=str(root/'app/src/main/assets/catalog/starter-main.m3u')
+run(JAVA,'-Xmx512m','-cp',cp_test,'org.junit.runner.JUnitCore',*classes)
+
 # All three builds use exactly the SAME original code, resources, and .so bytes.
 import io,hashlib,json
 consumer=out/'consumer-rules';consumer.mkdir(exist_ok=True)
@@ -112,7 +123,7 @@ rules=[default,out/'aapt-proguard.txt',*rulefiles,root/'app/proguard-televa.pro'
 report=out/'r8-report.pro'
 report.write_text("-printusage "+(out/'usage.txt').as_posix()+"\n-printseeds "+(out/'seeds.txt').as_posix()+"\n-printconfiguration "+(out/'effective-proguard.txt').as_posix()+"\n",encoding='utf8')
 rules.append(report)
-(out/'rule-provenance.json').write_text(json.dumps({str(p.relative_to(out)) if p.is_relative_to(out) else p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in rules},indent=2))
+(out/'rule-provenance.json').write_text(json.dumps({str(p.relative_to(out)) if out in p.parents else p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in rules},indent=2))
 (out/'dex-r8').mkdir(exist_ok=True)
 r8cmd=[JAVA,'-Xmx2500m','-cp',r8jar,'com.android.tools.r8.R8','--release','--min-api','24','--lib',platform,'--output',out/'dex-r8','--pg-map-output',out/'mapping.txt']
 for p in rules:r8cmd+=['--pg-conf',p]
@@ -131,18 +142,4 @@ def make(name,dexdir,dexCompression):
     return final
 r8=make('aligned',out/'dex-r8',ZIP_DEFLATED)
 run(B/('aapt2.exe' if os.name=='nt' else 'aapt2'),'dump','badging',r8)
-# Use exact dependency set and compiler as the APK, JUnit test fixtures only.
-testdir=out/'test-classes'; testdir.mkdir(exist_ok=True)
-cp_test=os.pathsep.join(map(str,[platform,*jars,out/'classes',G/'junit-4.13.2.jar',G/'hamcrest-core-1.3.jar',testdir]))
-kt_tests=list((root/'app/src/test/java').rglob('*.kt'))
-java_tests=list((root/'app/src/test/java').rglob('*.java'))
-run(JAVA,'-Xmx1500m','-cp',f'{G}/*','org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-reflect','-no-stdlib','-jvm-target','17','-classpath',cp_test,'-Xfriend-paths='+str(out/'classes'),'-d',testdir,*kt_tests)
-if java_tests:run(JAVA,'-m','jdk.compiler/com.sun.tools.javac.Main','-encoding','UTF-8','-source','17','-target','17','-cp',cp_test,'-d',testdir,*java_tests)
-classes=[]
-for file in [*kt_tests,*java_tests]:
- code=file.read_text(encoding='utf8'); package=re.search(r'^package\s+([\w.]+)',code,re.M).group(1)
- classes.append(package+'.'+file.stem)
-os.chdir(root)
-run(JAVA,'-cp',cp_test,'org.junit.runner.JUnitCore',*classes)
-
 print('PASS R8 optimized compressed DEX; original native stored/aligned',r8,flush=True)
