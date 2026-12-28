@@ -25,6 +25,7 @@ internal class PhoneRemotePad(
     expanded: Boolean,
     onExpanded: (Boolean) -> Unit,
     onKey: (Int) -> Unit,
+    onDirectionalHold: (Int,Int) -> Boolean,
     onDrag: (Int,Int) -> Unit,
 ) : FrameLayout(context) {
 
@@ -49,7 +50,32 @@ internal class PhoneRemotePad(
                     addView(view ?: View(context), LinearLayout.LayoutParams(cell, cell))
                 }
             }
-            fun key(icon: Icon, label: String, code: Int) = PadButton(icon, label) { onKey(code) }
+            fun key(icon: Icon, label: String, code: Int) = PadButton(icon, label) { onKey(code) }.apply{
+                if(code in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_RIGHT){
+                    var held=false
+                    setOnTouchListener{view,event->
+                        when(event.actionMasked){
+                            android.view.MotionEvent.ACTION_DOWN -> {
+                                held=onDirectionalHold(code,event.actionMasked)
+                                if(held)view.isPressed=true
+                                held
+                            }
+                            android.view.MotionEvent.ACTION_UP,android.view.MotionEvent.ACTION_CANCEL -> {
+                                if(!held)false else{
+                                    held=false;view.isPressed=false;onDirectionalHold(code,event.actionMasked);true
+                                }
+                            }
+                            else -> held
+                        }
+                    }
+                    addOnAttachStateChangeListener(object:View.OnAttachStateChangeListener{
+                        override fun onViewAttachedToWindow(v:View)=Unit
+                        override fun onViewDetachedFromWindow(v:View){
+                            if(held){held=false;onDirectionalHold(code,android.view.MotionEvent.ACTION_CANCEL)}
+                        }
+                    })
+                }
+            }
             val grip=PadButton(Icon.GRIP,"Переместить пульт"){}.apply{
                 canDrag(this,onDrag,performTap=false)
             }

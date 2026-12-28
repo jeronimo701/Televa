@@ -94,7 +94,7 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
   protected @C.FormatSupport int supportsFormatInternal(Format format) {
     String mimeType = Assertions.checkNotNull(format.sampleMimeType);
     // Televa: do not load optional native libraries while evaluating other formats.
-    if (!MimeTypes.AUDIO_MPEG_L2.equals(mimeType) || !FfmpegLibrary.isAvailable()) {
+    if (FfmpegLibrary.getCodecName(mimeType) == null || !FfmpegLibrary.isAvailable()) {
       return C.FORMAT_UNSUPPORTED_TYPE;
     } else if (!FfmpegLibrary.supportsFormat(mimeType)
         || (!sinkSupportsFormat(format, C.ENCODING_PCM_16BIT)
@@ -151,8 +151,16 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
    * from the decoder for the given input format and requested output encoding.
    */
   private boolean sinkSupportsFormat(Format inputFormat, @C.PcmEncoding int pcmEncoding) {
-    return sinkSupportsFormat(
-        Util.getPcmFormat(pcmEncoding, inputFormat.channelCount, inputFormat.sampleRate));
+    // Software AC-3/E-AC-3 output is downmixed when multichannel, so a stereo sink
+    // needs no Dolby license or bitstream passthrough capability.
+    int channels = isDolbyFallback(inputFormat) && inputFormat.channelCount != 1
+        ? 2 : inputFormat.channelCount;
+    return sinkSupportsFormat(Util.getPcmFormat(pcmEncoding, channels, inputFormat.sampleRate));
+  }
+
+  private static boolean isDolbyFallback(Format inputFormat) {
+    return MimeTypes.AUDIO_AC3.equals(inputFormat.sampleMimeType)
+        || MimeTypes.AUDIO_E_AC3.equals(inputFormat.sampleMimeType);
   }
 
   private boolean shouldOutputFloat(Format inputFormat) {
@@ -170,7 +178,7 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
       case SINK_FORMAT_SUPPORTED_DIRECTLY:
         // AC-3 is always 16-bit, so there's no point using floating point. Assume that it's worth
         // using for all other formats.
-        return !MimeTypes.AUDIO_AC3.equals(inputFormat.sampleMimeType);
+        return !isDolbyFallback(inputFormat);
       case SINK_FORMAT_UNSUPPORTED:
       case SINK_FORMAT_SUPPORTED_WITH_TRANSCODING:
       default:

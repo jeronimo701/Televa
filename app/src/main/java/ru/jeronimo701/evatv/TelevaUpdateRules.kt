@@ -5,6 +5,7 @@ import java.net.URI
 internal object TelevaUpdateRules {
     const val API="https://api.github.com/repos/jeronimo701/Televa/releases/latest"
     const val CAP=128L*1024*1024
+    fun isStableInstall(packageName:String)=packageName=="ru.jeronimo701.evatv"
     private val stable=Regex("[vV]?([0-9]{1,5})[.]([0-9]{1,5})[.]([0-9]{1,5})")
     private val releaseHosts=setOf("github.com","release-assets.githubusercontent.com","objects.githubusercontent.com",
         "github-releases.githubusercontent.com")

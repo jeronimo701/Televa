@@ -58,6 +58,9 @@ class MainActivity : Activity() {
         }
     }
     private val worker = Executors.newSingleThreadExecutor()
+    private val transferWorker = Executors.newSingleThreadExecutor()
+    private var transferBusy=false
+    private var restoreCommitInProgress=false
     private val playlistWorker=Executors.newSingleThreadExecutor()
     private val playlistNetwork=Executors.newSingleThreadExecutor()
     private val guideProbeWorker=Executors.newFixedThreadPool(2)
@@ -74,6 +77,52 @@ class MainActivity : Activity() {
     private var grid:ChannelGrid?=null
     private var allChannelsShelf: RecyclerView? = null
     private var viewingBox:LinearLayout?=null
+    private var continuePreviewButton:Button?=null
+    private var previewReturnFocus:java.lang.ref.WeakReference<View>?=null
+    private fun retainedPreviewAvailable()=!playerFullscreen&&playing!=null&&player!=null&&
+        sources.isNotEmpty()&&viewingBox?.isShown==true
+    private fun focusRetainedPreview():Boolean{
+        val parent=viewingBox?:return false
+        val button=continuePreviewButton?:return false
+        if(!retainedPreviewAvailable()||!button.isShown)return false
+        parent.descendantFocusability=ViewGroup.FOCUS_AFTER_DESCENDANTS
+        button.isFocusable=true
+        val ok=button.requestFocusFromTouch()||button.requestFocus()
+        if(ok)handledRemoteKeys.add(KeyEvent.KEYCODE_DPAD_LEFT)
+        else {button.isFocusable=false;parent.descendantFocusability=ViewGroup.FOCUS_BLOCK_DESCENDANTS}
+        return ok
+    }
+    private fun continueRetainedPreview(){
+        if(retainedPreviewAvailable())setFullscreen(true)
+    }
+    private fun routeRetainedPreview(event:KeyEvent):Boolean{
+        if(playerFullscreen||phoneRemoteDialog()?.isShowing==true||!retainedPreviewAvailable())return false
+        if(event.action!=KeyEvent.ACTION_DOWN)return false
+        val key=event.keyCode
+        val focus=currentFocus
+        if(focus===continuePreviewButton&&key in listOf(KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT,
+                KeyEvent.KEYCODE_DPAD_UP,KeyEvent.KEYCODE_DPAD_DOWN,KeyEvent.KEYCODE_BACK)){
+            if(event.repeatCount==0&&(key==KeyEvent.KEYCODE_DPAD_RIGHT||key==KeyEvent.KEYCODE_BACK)){
+                if(grid?.focusOpenDrawer()!=true){
+                    val target=previewReturnFocus?.get()?.takeIf{it.isShown&&it.isAttachedToWindow}
+                    if(target?.requestFocus()!=true)playing?.let{restoreCatalogFocus(it,remoteScopeKey)}
+                }
+                previewReturnFocus=null
+            }
+            handledRemoteKeys.add(key)
+            return true
+        }
+        // Shelves have no category drawer: use only their first tile's existing left boundary.
+        if(grid==null&&key==KeyEvent.KEYCODE_DPAD_LEFT&&event.repeatCount==0&&focus!=null&&
+            shelfFocusTargets.containsKey(focus)){
+            val row=focus.parent as? RecyclerView
+            if(row?.getChildAdapterPosition(focus)==0){
+                previewReturnFocus=java.lang.ref.WeakReference(focus)
+                return focusRetainedPreview()
+            }
+        }
+        return false
+    }
     private var lastExitBackAt=0L
     private val shelfFocusTargets=java.util.WeakHashMap<View,Pair<String,TvChannel>>()
     private fun fullscreenByDefault()=cfg.getBoolean("channel_fullscreen",false)
@@ -239,6 +288,7 @@ class MainActivity : Activity() {
 
     private val main = Handler(Looper.getMainLooper())
     private val cfg by lazy { getSharedPreferences("private_tv_settings", MODE_PRIVATE) }
+    private fun guideProgrammePreviewEnabled()=cfg.getBoolean(GuideProgrammePreviewPreference.KEY,GuideProgrammePreviewPreference.DEFAULT_ENABLED)
     private lateinit var screen: LinearLayout
     private var catalogueHeader:LinearLayout?=null
     private var catalogueSearch:View?=null
@@ -266,19 +316,26 @@ class MainActivity : Activity() {
     private var archiveFullscreenActions: LinearLayout? = null
     private var lastGuideUiStamp=0L
     private var lastGuideUiRevision=0L
+    private var lastGuideLogoPreview=0L
+    private var lastGuideProgrammePreview=0L
     private var lastGuideUiKey=""
-    private val guideUiListener=android.content.SharedPreferences.OnSharedPreferenceChangeListener { _,_ ->
-        main.post {
+    private val guideUiListener=android.content.SharedPreferences.OnSharedPreferenceChangeListener { _,changedKey ->
+        if(changedKey!="programme_preview_signal"||guideProgrammePreviewEnabled())main.post {
             if(isDestroyed||loadedMode.isBlank()) return@post
             val key=loadedMode
-            if(lastGuideUiKey!=key){lastGuideUiKey=key;lastGuideUiRevision=0L;lastGuideUiStamp=0L}
+            if(lastGuideUiKey!=key){lastGuideUiKey=key;lastGuideUiRevision=0L;lastGuideUiStamp=0L;lastGuideLogoPreview=0L;lastGuideProgrammePreview=0L}
+            val preview=GuideJobs.previewRevision(key)
+            val programmePreview=if(guideProgrammePreviewEnabled())GuideJobs.programmePreviewRevision(key)else 0L
+            val previewChanged=preview!=lastGuideLogoPreview||programmePreview!=lastGuideProgrammePreview
+            lastGuideLogoPreview=preview;lastGuideProgrammePreview=programmePreview
             val revision=GuideJobs.indexRevision(applicationContext,key)
             val committed=revision!=0L&&revision!=lastGuideUiRevision
-            if(committed)lastGuideUiRevision=revision
+            if(committed){lastGuideUiRevision=revision;syncOfflineTransferPolicy()}
             val progress=GuideJobs.progress(applicationContext,key)
             val completed=progress!=null&&progress.phase in setOf(GuideJobs.Phase.DONE,GuideJobs.Phase.FAILED)&&
                 progress.finishedAt!=lastGuideUiStamp
             if(completed&&progress!=null){
+                syncOfflineTransferPolicy()
                 lastGuideUiStamp=progress.finishedAt
                 when {
                     progress.partial -> toast("Телепрограмма обновлена частично. Подробности в настройках.",NoticeTone.WARNING)
@@ -291,7 +348,8 @@ class MainActivity : Activity() {
                     else -> toast("Телепрограмма обновлена")
                 }
             }
-            if(!committed||playerFullscreen)return@post
+            if(committed||(guideProgrammePreviewEnabled()&&previewChanged))refreshNowNext?.invoke()
+            if((!committed&&!previewChanged)||playerFullscreen)return@post
             val displayed=grid
             if(displayed!=null)displayed.refreshVisibleGuideMetadata()
             else refreshVisibleShelfLogos(shelves)
@@ -511,7 +569,7 @@ class MainActivity : Activity() {
         val pad=PhoneRemotePad(this,colors,phoneRemoteExpanded,{ open ->
             phoneRemoteExpanded=open
             syncPhoneRemote(true)
-        },::dispatchPhoneRemoteKey,::movePhoneRemote)
+        } ,::dispatchPhoneRemoteKey,::dispatchPhoneTimelineHold,::movePhoneRemote)
         pad.elevation=px(12).toFloat()
         // The token only establishes z-order above the active app/dialog window. Neither the
         // coordinates nor the input surface belongs to that menu; keys still target it.
@@ -540,6 +598,190 @@ class MainActivity : Activity() {
     }
 
     private var dispatchingScreenRemote=false
+    private fun seekDirection(key:Int):Int{
+        val direction=when(key){
+            KeyEvent.KEYCODE_DPAD_UP->PlaybackDirection.UP
+            KeyEvent.KEYCODE_DPAD_DOWN->PlaybackDirection.DOWN
+            KeyEvent.KEYCODE_DPAD_LEFT->PlaybackDirection.LEFT
+            KeyEvent.KEYCODE_DPAD_RIGHT->PlaybackDirection.RIGHT
+            else->return 0
+        }
+        return HiddenArchiveSeekFeedback.direction(direction,remoteMode())
+    }
+    private val hiddenSeek=ArchiveSeekHold(30_000L,10_000L)
+    private var hiddenSeekOrigin:HiddenArchiveSeekFeedback.Snapshot?=null
+    private var hiddenSeekProgramme:TvProgramme?=null
+    private var hiddenSeekChannel:TvChannel?=null
+    private var hiddenSeekEpoch=-1
+    private var hiddenSeekKey=0
+    private val hiddenHeldKeys=mutableSetOf<Int>()
+    private var hiddenSeekFading:View?=null
+    private var hiddenSeekView:LinearLayout?=null
+    private var hiddenSeekLabel:TextView?=null
+    private var hiddenSeekProgress:HiddenArchiveSeekRail?=null
+    private val hideHiddenSeek=Runnable{dismissHiddenSeek(true)}
+    private fun hiddenSeekAllowed()=archive&&playerFullscreen&&!customControlsVisible()&&!controllerVisible&&
+        nowNextOverlay==null&&phoneRemoteDialog()==null&&remoteDialog?.isShowing!=true&&allowPlay&&
+        window.decorView.hasWindowFocus()&&playing!=null&&playingArchiveProgramme!=null
+    private fun hiddenSeekValid()=hiddenSeekAllowed()&&hiddenSeekOrigin!=null&&hiddenSeekChannel===playing&&
+        hiddenSeekProgramme===playingArchiveProgramme&&hiddenSeekEpoch==playbackEpoch
+    private fun dismissHiddenSeek(fade:Boolean=false){
+        main.removeCallbacks(hideHiddenSeek)
+        hiddenSeekFading?.let{it.animate().cancel();(it.parent as? ViewGroup)?.removeView(it)};hiddenSeekFading=null
+        val view=hiddenSeekView?:return
+        hiddenSeekView=null;hiddenSeekLabel=null;hiddenSeekProgress=null
+        view.animate().cancel()
+        if(fade&&(Build.VERSION.SDK_INT<26||android.animation.ValueAnimator.areAnimatorsEnabled())&&view.isAttachedToWindow){
+            hiddenSeekFading=view;view.animate().alpha(0f).setDuration(150L).withEndAction{(view.parent as? ViewGroup)?.removeView(view);if(hiddenSeekFading===view)hiddenSeekFading=null}.start()
+        }
+        else (view.parent as? ViewGroup)?.removeView(view)
+    }
+    private fun cancelHiddenSeek(){
+        hiddenSeek.cancel();hiddenSeekOrigin=null;hiddenSeekProgramme=null;hiddenSeekChannel=null;hiddenSeekKey=0
+        main.removeCallbacks(hiddenSeekTick);fullscreenRoot?.removeCallbacks(hiddenSeekTick)
+        dismissHiddenSeek()
+    }
+    private fun showHiddenSeek(value:HiddenArchiveSeekFeedback.Display){
+        val root=fullscreenRoot?:return
+        if(hiddenSeekView==null){
+            val scale=playbackPanelTuning().percent/100f
+            val width=minOf((px(235)*scale).toInt(),(root.width-px(24)).takeIf{it>0}?:px(235))
+            val plate=vbox().apply{
+                gravity=Gravity.CENTER
+                isFocusable=false;isClickable=false
+                importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                val (top,bottom,edge)=if(playbackPanelStyle()==TvPlaybackPanel.Style.STANDARD)
+                    PlaybackPanelEdge.glassColors(playbackPanelOpacity(),0x9B32342C.toInt(),0xBE1D201B.toInt(),0x42E4E0C7)
+                    else PlaybackPanelEdge.glassColors(playbackPanelOpacity(),0xBF151812.toInt(),0xCC10120F.toInt(),0x4BE4E0C7)
+                background=GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,intArrayOf(top,bottom)).apply{
+                    cornerRadius=px(12).toFloat();setStroke(px(1),edge)
+                }
+                setPadding((px(12)*scale).toInt(),px(7),(px(12)*scale).toInt(),px(8))
+            }
+            val label=text("",(15f*scale).coerceIn(12f,30f)).apply{
+                gravity=Gravity.CENTER;maxLines=1;isFocusable=false;isClickable=false
+                setTextColor(Color.WHITE);setShadowLayer(px(3).toFloat(),0f,px(1).toFloat(),Color.BLACK)
+                ellipsize=android.text.TextUtils.TruncateAt.END
+                // Keep long deltas readable on narrow displays; only the label may scale down.
+                androidx.core.widget.TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(this,10,
+                    (15f*scale).toInt().coerceIn(12,30),1,android.util.TypedValue.COMPLEX_UNIT_SP)
+            }
+            val rail=HiddenArchiveSeekRail(this,colors.accent)
+            plate.addView(label,LinearLayout.LayoutParams(-1,-2))
+            plate.addView(rail,LinearLayout.LayoutParams(-1,(px(3)*scale).toInt().coerceAtLeast(1)).apply{topMargin=px(5)})
+            root.addView(plate,FrameLayout.LayoutParams(width,-2,Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply{
+                bottomMargin=(px(14)*scale).toInt()
+            })
+            hiddenSeekView=plate;hiddenSeekLabel=label;hiddenSeekProgress=rail
+        }
+        hiddenSeekLabel?.let{if(it.text!=value.label)it.text=value.label}
+        hiddenSeekProgress?.progress=value.progress
+    }
+    private fun hiddenSeekDisplay(wanted:Long,allowBoundary:Boolean):HiddenArchiveSeekFeedback.Display?{
+        val origin=hiddenSeekOrigin?:return null
+        val c=hiddenSeekChannel?:return null
+        val current=hiddenSeekProgramme?:return null
+        val now=System.currentTimeMillis()
+        val preferred=sources.getOrNull(activeSource)?.second
+        val move=if(allowBoundary&&preferred!=null)ArchiveBoundaryPolicy.resolve(c,current,wanted,
+            archiveManualPrevious,archiveManualNext,now,preferred,archiveByTime)else null
+        return if(move!=null)HiddenArchiveSeekFeedback.display(origin,move.programme.startMs,move.offset,
+            ArchiveTimelineRules.availableLength(move.programme.startMs,move.programme.stopMs,now))
+        else HiddenArchiveSeekFeedback.display(origin,current.startMs,wanted,origin.length)
+    }
+    private val hiddenSeekTick=object:Runnable{
+        override fun run(){
+            if(!hiddenSeekValid()){cancelHiddenSeek();return}
+            val length=hiddenSeekOrigin?.length?:return
+            val tick=hiddenSeek.tick(SystemClock.uptimeMillis(),length)
+            if(tick.cancelled){cancelHiddenSeek();return}
+            // On first hold frame replace a possible adjacent tap preview with the within-slice target.
+            (tick.preview?:hiddenSeek.preview)?.let{hiddenSeekDisplay(it,false)?.let(::showHiddenSeek)}
+            if(hiddenSeek.active){
+                if(tick.moving)fullscreenRoot?.postOnAnimation(this) else main.postDelayed(this,ArchiveSeekHold.BOUNDARY_POLL_MS)
+            }
+        }
+    }
+    private fun beginHiddenSeek(key:Int,repeat:Boolean):Boolean{
+        val direction=seekDirection(key)
+        if(direction==0||!hiddenSeekAllowed())return false
+        if(repeat&&!hiddenHeldKeys.contains(key))return false
+        if(!hiddenSeek.active){
+            if(repeat||!canSeekArchive())return false
+            val current=playingArchiveProgramme?:return false
+            val c=playing?:return false
+            val length=archiveDisplayLength()
+            if(length<=0)return false
+            dismissHiddenSeek()
+            hiddenSeekOrigin=HiddenArchiveSeekFeedback.Snapshot(current.startMs,ArchiveTimelineRules.target(archivePosition(),length),length)
+            hiddenSeekProgramme=current;hiddenSeekChannel=c;hiddenSeekEpoch=playbackEpoch
+        }else if(!hiddenSeekValid()){cancelHiddenSeek();return false}
+        val origin=hiddenSeekOrigin?:return false
+        hiddenHeldKeys.add(key)
+        val now=SystemClock.uptimeMillis()
+        val initial=hiddenSeek.down(direction,origin.position,origin.length,now,repeat=repeat)
+        if(initial!=null){
+            hiddenSeekKey=key
+            val delay=hiddenSeek.delayUntilMotion(now)
+            hiddenSeekDisplay(hiddenSeek.tapTarget()?:initial,delay>0L)?.let(::showHiddenSeek)
+            main.removeCallbacks(hiddenSeekTick);fullscreenRoot?.removeCallbacks(hiddenSeekTick)
+            main.postDelayed(hiddenSeekTick,delay)
+        }
+        return true
+    }
+    private fun finishHiddenSeek(key:Int,cancel:Boolean):Boolean{
+        if(!hiddenHeldKeys.remove(key))return false
+        if(key!=hiddenSeekKey)return true
+        if(cancel||!hiddenSeekValid()){cancelHiddenSeek();return true}
+        val origin=hiddenSeekOrigin?:return true
+        val direction=seekDirection(key)
+        val wanted=hiddenSeek.release(direction,false,SystemClock.uptimeMillis(),origin.length,allowBoundaryTap=true)
+        if(wanted==null){cancelHiddenSeek();return true}
+        cancelHiddenSeek()
+        // Exactly one actual jump. TEST27 resolves the seam and preserves the player's play/pause state.
+        if(jumpArchive(wanted,manualBoundary=true)){
+            val current=playingArchiveProgramme?:return true
+            val length=if(current.startMs==origin.start)origin.length else archiveAvailableLength()
+            showHiddenSeek(HiddenArchiveSeekFeedback.display(origin,current.startMs,archiveStartMs,length))
+            main.postDelayed(hideHiddenSeek,950L)
+        }
+        return true
+    }
+    private fun routeHiddenArchiveKey(event:KeyEvent):Boolean{
+        val key=event.keyCode
+        if(event.action==KeyEvent.ACTION_UP&&hiddenHeldKeys.contains(key))return finishHiddenSeek(key,event.isCanceled)
+        if(event.action!=KeyEvent.ACTION_DOWN)return false
+        if(event.repeatCount>0&&hiddenHeldKeys.contains(key)){
+            if(hiddenSeek.active&&hiddenSeekValid())beginHiddenSeek(key,true)
+            return true
+        }
+        if(event.repeatCount==0){
+            hiddenHeldKeys.remove(key)
+            if(seekDirection(key)!=0&&(controlMode()!=1||dispatchingScreenRemote)&&beginHiddenSeek(key,false))return true
+            if(hiddenSeek.active||hiddenSeekView!=null||hiddenSeekFading!=null)cancelHiddenSeek()
+        }
+        return false
+    }
+    private fun dispatchPhoneTimelineHold(code:Int,action:Int):Boolean{
+        if(action==MotionEvent.ACTION_DOWN&&beginHiddenSeek(code,false))return true
+        if((action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL)&&hiddenHeldKeys.contains(code))
+            return finishHiddenSeek(code,action==MotionEvent.ACTION_CANCEL)
+        if(code!=KeyEvent.KEYCODE_DPAD_LEFT&&code!=KeyEvent.KEYCODE_DPAD_RIGHT)return false
+        val panel=playbackPanel?:return false
+        val direction=if(code==KeyEvent.KEYCODE_DPAD_LEFT)-1 else 1
+        if(action==MotionEvent.ACTION_DOWN){
+            if(!archive||!playerFullscreen||!customControlsVisible()||!panel.timelineFocused()||phoneRemoteDialog()!=null)return false
+            renewControlsDeadline()
+            return panel.beginRemoteSeek(direction,virtual=true)
+        }
+        if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL){
+            val cancel=action==MotionEvent.ACTION_CANCEL||!archive||!customControlsVisible()||!panel.timelineFocused()
+            panel.finishRemoteSeek(direction,cancel)
+            renewControlsDeadline()
+            return true
+        }
+        return false
+    }
     private fun dispatchPhoneRemoteKey(code:Int){
         if(code!=KeyEvent.KEYCODE_BACK)lastExitBackAt=0L
         val dlg=phoneRemoteDialog()
@@ -589,12 +831,16 @@ class MainActivity : Activity() {
     }
     private val dismissNotice = Runnable { slideNoticeOut() }
     private var playbackPanel: TvPlaybackPanel? = null
-    private val hidePlaybackPanel=Runnable { hideCustomControls() }
+    private val hidePlaybackPanel=Runnable {
+        if(playbackPanel?.timelineInteracting()==true)renewControlsDeadline() else hideCustomControls()
+    }
     private var nowNextOverlay:View?=null
+    private var refreshNowNext:(()->Unit)?=null
     private val hideNowNextOverlay=Runnable { dismissNowNext(true) }
 
     private fun dismissNowNext(animated:Boolean) {
         main.removeCallbacks(hideNowNextOverlay)
+        refreshNowNext=null
         val overlay=nowNextOverlay?:return
         overlay.animate().cancel()
         fun remove() {
@@ -623,8 +869,40 @@ class MainActivity : Activity() {
     }
     private var recentRow: LinearLayout? = null
     private var favoriteRow: LinearLayout? = null
-    private lateinit var video: PlayerView
+    private lateinit var video: TelevaAspectPlayerView
     private var player: ExoPlayer? = null
+    private var videoDecoderInfo:String?=null
+    private fun describeVideoDecoder(name:String):String{
+        val safe=name.take(96).filter{it.isLetterOrDigit()||it in ".-_"}
+        val type=if(Build.VERSION.SDK_INT>=29)runCatching{
+            val codec=android.media.MediaCodecList(android.media.MediaCodecList.ALL_CODECS)
+                .codecInfos.firstOrNull{it.name==name}
+            when{codec?.isSoftwareOnly==true->"SW";codec?.isHardwareAccelerated==true->"HW";else->"?"}
+        }.getOrDefault("?")else "?"
+        return "$safe · $type"
+    }
+    private var playingAspectKey:String?=null
+    private fun currentAspectMode():ChannelAspectMode =
+        ChannelAspectPreferences.get(cfg.getString(ChannelAspectPreferences.KEY,"").orEmpty(),playingAspectKey)
+    private fun applyChannelAspect(){
+        if(::video.isInitialized)video.setChannelAspect(currentAspectMode())
+        // The SurfaceView is MATCH_PARENT inside Media3's aspect frame. Scale pixels
+        // into that actual surface, never crop in the decoder; FIT/ZOOM remain frame policies.
+        player?.setVideoScalingMode(androidx.media3.common.C.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+    }
+    private fun reapplyChannelAspectAfterLayout(){
+        applyChannelAspect()
+        val view=video
+        view.post{if(!isDestroyed&&video===view)applyChannelAspect()}
+    }
+    private fun saveChannelAspect(mode:ChannelAspectMode):Boolean{
+        val key=playingAspectKey?:return false
+        val encoded=ChannelAspectPreferences.withMode(cfg.getString(ChannelAspectPreferences.KEY,"").orEmpty(),key,mode)
+            ?:run{toast("Достигнут предел сохранённых пропорций каналов",NoticeTone.ERROR);return false}
+        cfg.edit().putString(ChannelAspectPreferences.KEY,encoded).apply()
+        applyChannelAspect()
+        return true
+    }
     private val playbackAudio = androidx.media3.common.AudioAttributes.Builder()
         .setUsage(androidx.media3.common.C.USAGE_MEDIA)
         .setContentType(androidx.media3.common.C.AUDIO_CONTENT_TYPE_MOVIE).build()
@@ -634,6 +912,7 @@ class MainActivity : Activity() {
     @Volatile private var archive = false
     @Volatile private var archiveBlocked = false
     private var playingArchiveProgramme:TvProgramme?=null
+    private var archiveByTime=false
     private var archiveBookmarkKey: String? = null
     private var archiveStartMs = 0L
     private var archiveRequestBase = 0L
@@ -642,6 +921,8 @@ class MainActivity : Activity() {
     private var archivePlayAtReady = true
     private var archiveCanReopen = false
     private var archiveNextProgramme:TvProgramme?=null
+    private var archiveManualPrevious:TvProgramme?=null
+    private var archiveManualNext:TvProgramme?=null
     private var archiveGuideGeneration=0
     private var archiveGuideCheckedAt=0L
     private var archiveMediaSerial=0L
@@ -649,10 +930,58 @@ class MainActivity : Activity() {
     private val archiveWindow = androidx.media3.common.Timeline.Window()
     private val archiveBookmarks by lazy { getSharedPreferences("eva_archive_bookmarks_v1",MODE_PRIVATE) }
     private fun archiveResumeEnabled()=cfg.getBoolean("archive_resume",true)
+    private fun subtitlesEnabled()=cfg.getBoolean("subtitles_enabled",SubtitlePreference.DEFAULT_ENABLED)
+    private fun applySubtitlePreference(target:ExoPlayer?=player){
+        target ?: return
+        val disableText=SubtitlePreference.disableTextTracks(subtitlesEnabled())
+        val current=target.trackSelectionParameters
+        if(current.disabledTrackTypes.contains(androidx.media3.common.C.TRACK_TYPE_TEXT)!=disableText){
+            target.trackSelectionParameters=current.buildUpon()
+                .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT,disableText).build()
+        }
+    }
+    // A manually paused live source must not be reopened by the background
+    // failure/rebuffer timers. Resolve catch-up only after an explicit resume.
+    private data class LivePause(val channel:TvChannel,val epoch:Int,val mode:String,val sourceIndex:Int)
+    private var livePause:LivePause?=null
+    private var suppressLivePauseSignal=false
     private var playbackEpoch = 0
     private var pendingArchiveStartEpoch = -1
     private var gotFrame = false
     private var retried = false
+    private val liveRecovery=LiveRecovery()
+    private var liveRetryTask:Runnable?=null
+    private var liveStatus:String?=null
+    private var liveBadge:TextView?=null
+    private var resumeFreshLive=false
+    private fun setLiveStatus(message:String?){
+        liveStatus=message
+        liveBadge?.let{it.text=message.orEmpty();it.visibility=if(message==null)View.GONE else View.VISIBLE}
+    }
+    private fun stopLiveRecovery(clear:Boolean=true){
+        liveRetryTask?.let(main::removeCallbacks);liveRetryTask=null
+        main.removeCallbacks(liveWatch)
+        if(clear)setLiveStatus(null)
+    }
+    private val liveWatch=object:Runnable {
+        override fun run(){
+            val p=player?:return
+            if(!allowPlay||archive||playing==null||livePause!=null||liveRetryTask!=null||!p.playWhenReady)return
+            if(liveCandidate(p)){
+                if(p.playbackSuppressionReason!=Player.PLAYBACK_SUPPRESSION_REASON_NONE){
+                    liveRecovery.begin(SystemClock.elapsedRealtime());main.postDelayed(this,2000L);return
+                }
+                val ready=p.playbackState==Player.STATE_READY
+                val expectsVideo=p.currentTracks.containsType(androidx.media3.common.C.TRACK_TYPE_VIDEO)
+                if(ready&&(!expectsVideo||gotFrame))setLiveStatus(null)
+                if(liveRecovery.observe(SystemClock.elapsedRealtime(),p.currentPosition.coerceAtLeast(0L),ready,expectsVideo,gotFrame)){
+                    failSource(playbackEpoch);return
+                }
+            }
+            main.postDelayed(this,2000L)
+        }
+    }
+
     private var allowPlay = false
     private var coldLaunchProfile: String? = null
     private var startupListReady = false
@@ -719,15 +1048,38 @@ class MainActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        // Recover a previous interrupted local restore before reading any settings.
+        runCatching{SettingsTransfer.recover(applicationContext)}.onFailure{android.util.Log.w("EvaTv","Restore recovery: "+it.javaClass.simpleName)}
+        // Migrate the old transient TEST7 restore locks without modifying actual source preferences.
+        if(GuideUiPolicy.legacyRestoreFlags.any(cfg::contains)){
+            val migration=cfg.edit()
+            GuideUiPolicy.legacyRestoreFlags.forEach{migration.remove(it)}
+            migration.apply()
+        }
+        if(!cfg.getBoolean("guide_source_shape_v2",false)){
+            val oldChoice=cfg.getInt("guide_choice",if(cfg.getString("epg","").isNullOrBlank())0 else 4)
+            val migrated=GuideSourceOptions.migrateLegacyChoice(oldChoice,cfg.getBoolean("epg_square",false))
+            // Keep epg_square for Auto only; explicit sources no longer depend on it.
+            cfg.edit().putInt("guide_choice",migrated).putBoolean("guide_source_shape_v2",true).commit()
+        }
         ensurePlaybackPanelStyle()
         window.statusBarColor = fill; window.navigationBarColor = fill
+        syncOfflineTransferPolicy()
         recents.addAll(cfg.getString("recents", "").orEmpty().split("\n").filter { it.isNotBlank() })
         favorites.addAll(cfg.getStringSet("favorites", emptySet()).orEmpty())
         makeScreen()
+        // Settings and categories must exist even before the first network response.
+        redraw()
         applyImmersive()
         coldLaunchProfile=if(state==null)startupProfile(settingsValue())else null
         initialized = true
         refreshPlaylist(false,coldLaunch=true)
+        main.post{offerIncomingTransfer(intent)}
+    }
+
+    override fun onNewIntent(intent:Intent){
+        super.onNewIntent(intent)
+        offerIncomingTransfer(intent)
     }
 
     override fun onConfigurationChanged(next: Configuration) {
@@ -749,8 +1101,9 @@ class MainActivity : Activity() {
         GuideJobs.addProgressListener(applicationContext,guideUiListener)
         player?.setAudioAttributes(playbackAudio,true)
         if(previousReady) {
-            if(archive)offerForegroundArchiveResume() else player?.play()
+            if(archive)offerForegroundArchiveResume() else if(resumeFreshLive&&livePause==null&&activeSource in sources.indices){liveRecovery.reset();playSource(activeSource)} else player?.play()
         }
+        resumeFreshLive=false
         if(archive)archiveTick.run()
         syncPlaybackScreenOn()
         maybeResumeStartup()
@@ -760,7 +1113,7 @@ class MainActivity : Activity() {
         appUpdates.resume()
         if(portal?.isOpen()==false)stopLan()
     }
-    override fun onPause() { appUpdates.pause();clearChannelNumber(); super.onPause() }
+    override fun onPause() { cancelHiddenSeek();appUpdates.pause();clearChannelNumber(); super.onPause() }
 
     @Suppress("DEPRECATION")
     private fun applyImmersive() {
@@ -786,13 +1139,14 @@ class MainActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus:Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if(!hasFocus)cancelHiddenSeek()
         if(hasFocus){applyImmersive();main.post{syncPhoneRemote()}}
     }
 
     private fun syncPlaybackScreenOn(){
         val p=player
         val awake=allowPlay&&playing!=null&&p!=null&&p.playWhenReady&&
-            (p.playbackState==Player.STATE_READY||p.playbackState==Player.STATE_BUFFERING)
+            (p.playbackState==Player.STATE_READY||p.playbackState==Player.STATE_BUFFERING||liveRetryTask!=null)
         val flag=WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
         val existing=window.attributes.flags and flag!=0
         if(awake!=existing){if(awake)window.addFlags(flag) else window.clearFlags(flag)}
@@ -803,6 +1157,7 @@ class MainActivity : Activity() {
         videoClock?.visibility=if(playerFullscreen&&menu)View.VISIBLE else View.GONE
     }
     override fun onStop() {
+        cancelHiddenSeek();hiddenHeldKeys.clear()
         lastExitBackAt=0L
         removePhoneRemote()
         dismissNowNext(false)
@@ -815,16 +1170,20 @@ class MainActivity : Activity() {
         coldLaunchProfile=null
         fullscreenOnLiveStart=false
         main.removeCallbacks(archiveTick)
-        previousReady = player?.playWhenReady == true
+        previousReady = player?.playWhenReady == true||liveRetryTask!=null
+        resumeFreshLive=!archive&&livePause==null&&playing!=null&&(liveRetryTask!=null||player?.let(::liveCandidate)==true)
+        if(!archive&&livePause==null)playbackEpoch++
+        stopLiveRecovery()
         player?.let { it.pause(); it.setAudioAttributes(playbackAudio,false) }
         super.onStop()
     }
     override fun onDestroy() {
+        cancelHiddenSeek();hiddenHeldKeys.clear()
         appUpdates.close()
         liveStartProbes.shutdownNow()
         removePhoneRemote()
-        remoteDialog?.dismiss(); stopLan(); main.removeCallbacksAndMessages(null); worker.shutdownNow(); playlistWorker.shutdownNow(); playlistNetwork.shutdownNow(); guideProbeWorker.shutdownNow(); guideLookup.shutdownNow(); quickGuideWorker.shutdownNow(); programmeSearchWorker.shutdownNow()
-        video.player = null; player?.release(); player = null
+        remoteDialog?.dismiss(); stopLan(); main.removeCallbacksAndMessages(null); worker.shutdownNow(); transferWorker.shutdownNow(); playlistWorker.shutdownNow(); playlistNetwork.shutdownNow(); guideProbeWorker.shutdownNow(); guideLookup.shutdownNow(); quickGuideWorker.shutdownNow(); programmeSearchWorker.shutdownNow()
+        video.player = null; player?.release(); player = null;videoDecoderInfo=null
         super.onDestroy()
     }
 
@@ -855,6 +1214,7 @@ class MainActivity : Activity() {
     }
 
     private fun makeScreen() {
+        cancelHiddenSeek()
         archiveFullscreenActions=null
         playbackPanel=null
         main.removeCallbacks(hidePlaybackPanel)
@@ -919,8 +1279,10 @@ class MainActivity : Activity() {
             it.descendantFocusability=ViewGroup.FOCUS_BLOCK_DESCENDANTS
             if(playing==null)it.visibility=View.GONE
         }
-        video=PlayerView(this).apply{
+        video=TelevaAspectPlayerView(this).apply{
+            setChannelAspect(currentAspectMode())
             setBackgroundColor(Color.BLACK)
+            setKeepContentOnPlayerReset(!archive)
             useController=false;controllerAutoShow=false
             isFocusable=false;isFocusableInTouchMode=false
             importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -941,12 +1303,27 @@ class MainActivity : Activity() {
             // but the inline picture and Media3 children never enter the D-pad focus graph.
             isFocusable=false
         }
+        liveBadge=TextView(this).apply{
+            textSize=13f;setTextColor(Color.WHITE);setPadding(px(9),px(5),px(9),px(5))
+            background=frame(0x88000000.toInt(),9)
+            isFocusable=false;isClickable=false;importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }.also{badge->video.addView(badge,FrameLayout.LayoutParams(-2,-2,Gravity.TOP or Gravity.START).apply{
+            topMargin=px(16);marginStart=px(16)
+        })}
+        setLiveStatus(liveStatus)
         viewing.addView(video,LinearLayout.LayoutParams(-1,if(large) px(250) else px(188)))
         now=text(playing?.name ?: "Выберите канал",17f).apply{ maxLines=2; setPadding(0,px(8),0,px(8)) }
         viewing.addView(now)
         viewing.addView(text("OK на канале: весь экран · Назад: закрыть",12f,true).apply{
             setPadding(0,0,0,px(8));isFocusable=false
         })
+        continuePreviewButton=button("Продолжить просмотр"){continueRetainedPreview()}.apply{
+            // Do not enter the normal catalogue focus graph; a second LEFT explicitly enables it.
+            isFocusable=false
+            setOnFocusChangeListener{v,focused->
+                if(!focused){v.isFocusable=false;viewing.descendantFocusability=ViewGroup.FOCUS_BLOCK_DESCENDANTS}
+            }
+        }.also{viewing.addView(it,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=px(8)})}
         archiveActionRow=null
         archiveControls=emptyList()
         archiveTime=null
@@ -969,6 +1346,7 @@ class MainActivity : Activity() {
             remoteChannelIds=grid?.currentItems()?.map(::identity).orEmpty();activateCatalogChannel(ch,resumeArchivePreview=true)
         },::showChannelActions,::cachedProgramme,colors=colors,fallbackLogo=::resolveGuideLogo,
             openSettings=::settings,openSearch={showProgrammeSearch()},openWatchLater={showWatchLaterQueue()},
+            focusRetainedPlayback=::focusRetainedPreview,
             numberFor={ c, scope -> channelNumber(c,scope,grid?.currentCategoryKey()?:"all") },
             initialDensity=cardDensity()) else null
         val catalogue=FrameLayout(this)
@@ -990,6 +1368,7 @@ class MainActivity : Activity() {
     private fun setFullscreen(on:Boolean) {
         if(on==playerFullscreen&&on&&video.parent is FrameLayout&&
             (playbackPanel!=null)==(channelRemote()||archive))return
+        cancelHiddenSeek()
         if(on&&playerFullscreen&&playbackPanel!=null)hideCustomControls()
         playerFullscreen=on
         lastExitBackAt=0L
@@ -1031,6 +1410,7 @@ class MainActivity : Activity() {
                 playbackPanel=panel
                 full.addView(panel,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM))
                 setContentView(full)
+                reapplyChannelAspectAfterLayout()
                 applyImmersive()
                 syncPhoneRemote(true)
                 if(!usesTouch())video.requestFocus()
@@ -1042,6 +1422,7 @@ class MainActivity : Activity() {
                 topMargin=px(12);marginEnd=px(12)
             })
             setContentView(full)
+            reapplyChannelAspectAfterLayout()
             applyImmersive()
             syncPhoneRemote(true)
             syncFullscreenArchiveActions()
@@ -1055,6 +1436,7 @@ class MainActivity : Activity() {
             if(fullscreenByDefault())stopInlinePlayback(restoreFocus=false)
             video.player=null
             makeScreen();video.player=player
+            reapplyChannelAspectAfterLayout()
             if(category!=null)grid?.restoreCategory(category)
             redraw()
             if(!usesTouch()&&previous!=null)screen.post{restoreCatalogFocus(previous,remoteScopeKey)}
@@ -1110,12 +1492,15 @@ class MainActivity : Activity() {
     }
 
     private fun stopInlinePlayback(restoreFocus:Boolean=true){
+        cancelHiddenSeek()
         val c=playing?:return
         saveArchivePosition()
         clearChannelNumber()
         coldLaunchProfile=null;fullscreenOnLiveStart=false
         playbackEpoch++;pendingArchiveStartEpoch=-1
-        playing=null;playingProfile=null;archive=false;playingArchiveProgramme=null;archiveBookmarkKey=null
+        stopLiveRecovery();liveRecovery.reset()
+        livePause=null
+        playing=null;playingProfile=null;playingAspectKey=null;archive=false;playingArchiveProgramme=null;archiveBookmarkKey=null
         archiveStartMs=0;sources=emptyList();activeSource=0;gotFrame=false
         player?.let{it.stop();it.setAudioAttributes(playbackAudio,false)}
         syncPlaybackScreenOn()
@@ -1133,12 +1518,13 @@ class MainActivity : Activity() {
         if(customControlsVisible())main.postDelayed(hidePlaybackPanel,4000L)
     }
     private fun showCustomControls(){
+        cancelHiddenSeek()
         dismissNowNext(false)
         val panel=playbackPanel?:return
         updatePlaybackPanel()
         panel.setDirections(when(remoteMode()){
-            0 -> if(archive)"Без панели: ← Каналы  ·  ↑↓ Перемотка" else "Без панели: ← Каналы  ·  Описание →"
-            1 -> if(archive)"Без панели: ↓ Каналы  ·  ←→ Перемотка" else "Без панели: ↑ Описание  ·  ↓ Каналы"
+            0 -> if(archive)"↑ Шкала  ·  ↓ Кнопки  ·  ←→ Перемотка" else "Без панели: ← Каналы  ·  Описание →"
+            1 -> if(archive)"↑ Шкала  ·  ↓ Кнопки  ·  ←→ Перемотка" else "Без панели: ↑ Описание  ·  ↓ Каналы"
             else -> ""
         })
         panel.reveal()
@@ -1152,6 +1538,7 @@ class MainActivity : Activity() {
         val panel=playbackPanel?:return
         val focused=currentFocus
         val restore=focused!=null&&isChildOf(focused,panel)
+        panel.cancelTimelinePreview()
         panel.visibility=View.GONE
         syncClock()
         main.removeCallbacks(hidePlaybackPanel)
@@ -1167,16 +1554,20 @@ class MainActivity : Activity() {
         }.joinToString(" · ")
         playbackPanel?.update(p?.playWhenReady==true,archive,canSeekArchive(),
             if(archive)archivePosition()else 0L,if(archive)archiveDisplayLength()else 0L,video.resizeMode==AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
-            streamInfo=detail,channelTitle=(if(archive)playingArchiveProgramme?.title else null)?:playing?.name.orEmpty())
+            streamInfo=detail,channelTitle=(if(archive)playingArchiveProgramme?.title else null)?:playing?.name.orEmpty(),touchControls=usesTouch())
     }
     private fun seekWithTimeline(ms:Long){
-        if(!jumpArchive(ms))return
+        if(!jumpArchive(ms,manualBoundary=true))return
         renewControlsDeadline()
     }
     private fun playbackAction(action:TvPlaybackPanel.Action) {
         when(action){
             TvPlaybackPanel.Action.PLAY_PAUSE -> player?.let{
-                if(it.playWhenReady){it.pause();it.setAudioAttributes(playbackAudio,false)}
+                if(it.playWhenReady){
+                    if(archive||!captureLivePause(it)){it.pause();it.setAudioAttributes(playbackAudio,false)}
+                }
+                else if(!archive&&livePause!=null)resumeLivePause()
+                else if(!archive&&liveStatus?.startsWith("Источники недоступны")==true){liveRecovery.reset();playSource(activeSource)}
                 else if(archive&&it.playbackState==Player.STATE_ENDED)jumpArchive(0L,true)
                 else {it.setAudioAttributes(playbackAudio,true);it.play()}
             }
@@ -1199,6 +1590,40 @@ class MainActivity : Activity() {
         updatePlaybackPanel()
         renewControlsDeadline()
     }
+    private fun liveCandidate(p:Player)=LivePauseRules.isLive(p.isCurrentMediaItemLive,
+        p.isCurrentMediaItemDynamic,p.isCurrentMediaItemSeekable,p.duration,
+        playing?.let{c->c.urls.any{url->
+            val m=c.streamMetadata[url]
+            LivePauseRules.declaredLive(m?.catchupMode?:c.catchupMode,m?.catchupSource?:c.catchupSource,
+                m?.catchupDays?:c.catchupDays)
+        }}==true)
+
+    // User-paused live playback does not keep fetching a manifest/buffer, and
+    // it never resolves an EPG programme or promotes another stream to archive.
+    private fun captureLivePause(p:Player):Boolean {
+        val c=playing?:return false
+        if(archive||!allowPlay||livePause!=null||(liveRetryTask==null&&!liveCandidate(p)))return false
+        val hold=LivePause(c,++playbackEpoch,loadedMode,sources.getOrNull(activeSource)?.second?:0)
+        livePause=hold
+        stopLiveRecovery();liveRecovery.reset()
+        suppressLivePauseSignal=true
+        try{p.pause();p.stop();p.setAudioAttributes(playbackAudio,false)}
+        finally{suppressLivePauseSignal=false}
+        toast("Пауза прямого эфира",NoticeTone.NORMAL)
+        return true
+    }
+
+    private fun resumeLivePause(){
+        val hold=livePause?:return
+        if(isDestroyed||archive||!allowPlay||player==null||playing!==hold.channel||
+            playbackEpoch!=hold.epoch||loadedMode!=hold.mode)return
+        val index=LivePauseRules.resumeIndex(sources.map{it.second},hold.sourceIndex,activeSource)?:return
+        livePause=null
+        retried=false;liveRecovery.reset()
+        toast("Возвращаюсь в прямой эфир",NoticeTone.NORMAL)
+        playSource(index)
+    }
+
     private fun remainingLabel(stop:Long,now:Long):String{
         val seconds=((stop-now).coerceAtLeast(0L)+999)/1000
         return if(seconds<60)"ещё < 1 мин" else "ещё "+((seconds+59)/60)+" мин"
@@ -1249,16 +1674,27 @@ class MainActivity : Activity() {
         syncClock()
         main.postDelayed(hideNowNextOverlay,10_000L)
         val mode=loadedMode
-        if(guideLookup.isShutdown)return
-        guideLookup.execute{
-            val cached=GuideJobs.readFor(applicationContext,mode,c)
-            val list=cached.ifEmpty{if(allowQuickGuide(mode))StandardGuide.fetch(c)else emptyList()}
-            main.post(object:Runnable{
-                override fun run(){
-                    if(isDestroyed||nowNextOverlay!==content||playing!=c||!content.isAttachedToWindow)return
+        var inFlight=false
+        var requestedAgain=false
+        fun update(){
+            if(isDestroyed||nowNextOverlay!==content||playing!=c||mode!=loadedMode||guideLookup.isShutdown)return
+            if(inFlight){requestedAgain=true;return}
+            inFlight=true
+            try{guideLookup.execute{
+                val cached=GuideJobs.readFor(applicationContext,mode,c)
+                val previewEnabled=guideProgrammePreviewEnabled()
+                val revision=if(previewEnabled)GuideJobs.programmePreviewRevision(mode)else 0L
+                val staged=if(previewEnabled)GuideJobs.previewProgrammes(mode,c)else emptyList()
+                val quick=if(cached.isEmpty()&&staged.isEmpty()&&allowQuickGuide(mode))StandardGuide.fetch(c)else emptyList()
+                main.post{
+                    inFlight=false
+                    if(isDestroyed||nowNextOverlay!==content||playing!=c||mode!=loadedMode||!content.isAttachedToWindow||refreshNowNext==null)return@post
+                    if(previewEnabled!=guideProgrammePreviewEnabled()||(previewEnabled&&revision!=GuideJobs.programmePreviewRevision(mode))){update();return@post}
                     val now=System.currentTimeMillis()
-                    val current=list.firstOrNull{now>=it.startMs&&now<it.stopMs}
-                    val next=list.filter{it.startMs>now}.minByOrNull{it.startMs}
+                    fun current(items:List<TvProgramme>)=items.firstOrNull{now>=it.startMs&&now<it.stopMs}
+                    fun next(items:List<TvProgramme>)=items.filter{it.startMs>now}.minByOrNull{it.startMs}
+                    val current=current(cached)?:current(staged)?:current(quick)
+                    val next=next(cached)?:next(staged)?:next(quick)
                     nowRow.text=current?.let{"Сейчас · "+it.title+"\nДо "+fmt.format(Date(it.stopMs))+" · "+remainingLabel(it.stopMs,now)}
                         ?:"Сейчас · Нет программы"
                     if(current==null)progress.visibility=View.GONE else{
@@ -1266,9 +1702,13 @@ class MainActivity : Activity() {
                         progress.visibility=View.VISIBLE
                     }
                     nextRow.text=next?.let{"Далее · "+fmt.format(Date(it.startMs))+"  "+it.title}?:"Далее · Нет программы"
+                    if(requestedAgain){requestedAgain=false;update()}
                 }
-            })
+            }}catch(_:java.util.concurrent.RejectedExecutionException){inFlight=false}
         }
+        refreshNowNext=::update
+        update()
+
     }
 
     private fun showRecentPlaybackChannels(){
@@ -1278,7 +1718,7 @@ class MainActivity : Activity() {
         val channels=recents.mapNotNull(byId::get)
         if(channels.isEmpty()){
             remoteModal("Недавние каналы",text("Здесь появятся просмотренные каналы.",15f),dock=RemoteDock.BOTTOM,wideQuickPanel=true)
-        }else showRemoteChannels(channels,"Недавние каналы",RemoteDock.BOTTOM,"recent")
+        }else showRemoteChannels(channels,"Недавние каналы",RemoteDock.BOTTOM,"recent",quickRecent=true)
     }
 
     private fun showPlayerOptions(){
@@ -1313,9 +1753,38 @@ class MainActivity : Activity() {
             fit.isSelected=!zoom;fill.isSelected=zoom
             fit.text=if(zoom)"Вписать" else "✓  Вписать"
             fill.text=if(zoom)"✓  Заполнить экран" else "Заполнить экран"
-            streamPicker?.nextFocusUpId=if(zoom)fill.id else fit.id
+            
         }
         syncModes()
+        content.addView(text("Пропорции канала",13f,true).apply{setPadding(px(3),px(9),px(3),px(6))})
+        val aspectRow=hrow()
+        content.addView(aspectRow,LinearLayout.LayoutParams(-1,-2))
+        var syncAspect:()->Unit={}
+        val aspectButtons=ChannelAspectMode.entries.mapIndexed{i,mode->
+            button(mode.label){if(saveChannelAspect(mode))syncAspect()}.apply{
+                id=View.generateViewId()
+                minWidth=0;minimumWidth=0
+                setPadding(px(8),px(4),px(8),px(4))
+                nextFocusUpId=if(i==0)fit.id else fill.id
+                aspectRow.addView(this,LinearLayout.LayoutParams(0,-2,1f).apply{if(i>0)marginStart=px(8)})
+            }
+        }
+        aspectButtons.forEachIndexed{i,b->
+            if(i>0)b.nextFocusLeftId=aspectButtons[i-1].id
+            if(i+1<aspectButtons.size)b.nextFocusRightId=aspectButtons[i+1].id
+        }
+        fit.nextFocusDownId=aspectButtons.first().id
+        fill.nextFocusDownId=aspectButtons.last().id
+        syncAspect={
+            val chosen=currentAspectMode()
+            for((i,b) in aspectButtons.withIndex()){
+                val mode=ChannelAspectMode.entries[i]
+                b.isSelected=chosen==mode
+                b.text=if(b.isSelected)"✓  "+mode.label else mode.label
+            }
+            streamPicker?.nextFocusUpId=aspectButtons[chosen.ordinal].id
+        }
+        syncAspect()
         val currentStream=text("",14f).apply{setLineSpacing(px(3).toFloat(),1f)}
         val info=vbox().apply{
             background=glass(14,150)
@@ -1330,10 +1799,9 @@ class MainActivity : Activity() {
         if(sources.isNotEmpty()){
             val select=button("Выбрать поток"){showRemoteStreams(RemoteDock.BOTTOM,onBack=::showPlayerOptions)}
             select.id=View.generateViewId()
-            fit.nextFocusDownId=select.id
-            fill.nextFocusDownId=select.id
+            aspectButtons.forEach{it.nextFocusDownId=select.id}
             streamPicker=select
-            syncModes()
+            syncModes();syncAspect()
             content.addView(select,LinearLayout.LayoutParams(-1,-2).apply{topMargin=px(8)})
         }
         // Keep this dock usable in short landscape windows or with enlarged system fonts.
@@ -1381,7 +1849,7 @@ class MainActivity : Activity() {
                     bufferMs=p?.takeIf{it.playbackState!=Player.STATE_IDLE}?.totalBufferedDuration,
                     declaredAudio=declaredAudio,audioDeclared=audioGroups.isNotEmpty(),audioSupported=audioSupported
                 )
-                val updated=details.joinToString("\n")
+                val updated=(details+listOf("Декодер: "+(videoDecoderInfo?:"не определён"))+video.outputDiagnostics(playerFullscreen)).joinToString("\n")
                 if(currentStream.text.toString()!=updated)currentStream.text=updated
                 main.postDelayed(this,1_150L)
             }
@@ -1490,8 +1958,10 @@ class MainActivity : Activity() {
             else -> -1
         }
         if(event.action==KeyEvent.ACTION_DOWN&&(digit>=0||key in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_CENTER))lastTouch=false
-        if(routeCatalogueHeader(event))return true
+        if(routeHiddenArchiveKey(event))return true
         if(event.action==KeyEvent.ACTION_UP&&handledRemoteKeys.remove(key))return true
+        if(routeRetainedPreview(event))return true
+        if(routeCatalogueHeader(event))return true
         if(numberMode()!=0&&digit>=0&&!archive&&currentFocus !is EditText&&
             remoteDialog?.isShowing!=true&&event.action==KeyEvent.ACTION_DOWN){
             if(event.repeatCount==0)collectChannelDigit(digit)
@@ -1516,12 +1986,18 @@ class MainActivity : Activity() {
         }
         if(customControlsVisible() && (ok||key in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_RIGHT)){
             renewControlsDeadline()
+            val panel=playbackPanel
+            if(archive&&panel?.timelineFocused()==true&&(key==KeyEvent.KEYCODE_DPAD_DOWN||ok)){
+                panel.focusPrimary()
+                handledRemoteKeys.add(key)
+                return true
+            }
             if(key==KeyEvent.KEYCODE_DPAD_DOWN||key==KeyEvent.KEYCODE_DPAD_UP){
                 handledRemoteKeys.add(key)
+                if(key==KeyEvent.KEYCODE_DPAD_UP&&archive&&panel?.timelineFocused()!=true&&panel?.focusTimeline()==true)return true
                 if(key==KeyEvent.KEYCODE_DPAD_DOWN)showRecentPlaybackChannels() else showNowNext()
                 return true
             }
-            val panel=playbackPanel
             val focus=currentFocus
             if(panel!=null&&(focus==null||!isChildOf(focus,panel))){
                 panel.focusPrimary()
@@ -2070,7 +2546,7 @@ class MainActivity : Activity() {
     private fun showRemoteChannels(
         channels:List<TvChannel> = currentChannelOrder(), title:String = "Каналы",
         dock:RemoteDock = RemoteDock.START,scopeKey:String=remoteScopeKey,highlighted:TvChannel?=playing,
-        cursor:DockCursor?=null
+        cursor:DockCursor?=null,quickRecent:Boolean=false
     ) {
         if(channels.isEmpty())return
         val selected=channels.indexOfFirst{c->highlighted?.let{identity(c)==identity(it)}==true}.coerceAtLeast(0)
@@ -2107,7 +2583,9 @@ class MainActivity : Activity() {
                 showRemoteChannels(channels,title,dock,scopeKey,c,cursor=saved)
             },returnArrow=KeyEvent.KEYCODE_DPAD_LEFT)
         }
-        val isRecent=scopeKey=="recent"
+        // Only the explicit quick bottom history panel suppresses category/programme navigation.
+        // A normal fullscreen channel drawer from the Recent category is still a full drawer.
+        val isRecent=quickRecent
         val content=vbox().apply{
             if(!isRecent){
             val hint=hrow().apply{
@@ -2234,6 +2712,10 @@ class MainActivity : Activity() {
             })
         scroll.post{if(dlg.isShowing&&!usesTouch()){scroll.requestFocusFromTouch();scroll.requestFocus()}}
         val recorded=playingArchiveProgramme.takeIf{archive}
+        if(archive&&archiveByTime&&recorded!=null){
+            body.text=recorded.title+"\nНет телепрограммы и описания передачи."
+            return
+        }
         val key=loadedMode
         if(guideLookup.isShutdown)return
         guideLookup.execute{
@@ -2267,13 +2749,12 @@ class MainActivity : Activity() {
             setOnItemClickListener{_,_,index,_->
                 if(index in choices.indices&&playing==channel&&sources==choices){
                     remoteDialog?.dismiss();val target=archivePosition().takeIf{archive};saveArchivePosition()
-                retried=false;playSource(index,target)
+                retried=false;liveRecovery.reset();playSource(index,target)
                 }
             }
         }
-        remoteModal("Потоки",options,dockListHeight(choices.size,dock),dock,onBack=onBack,keyAction={code->
-            if(code==exitArrow(dock)&&onBack!=null){remoteDialog?.dismiss();onBack();true}else false
-        })
+        // UP/DOWN are list navigation; Back still returns via the modal onCancel.
+        remoteModal("Потоки",options,dockListHeight(choices.size,dock),dock,onBack=onBack)
         options.restore(DockCursor(activeSource.coerceIn(0,choices.lastIndex)))
     }
 
@@ -2382,6 +2863,8 @@ class MainActivity : Activity() {
                         clearChannelNumber()
                         saveArchivePosition()
                         playbackEpoch++
+                        stopLiveRecovery();liveRecovery.reset()
+                        livePause=null
                         player?.stop();playing=null;archive=false;sources=emptyList()
                         if(playerFullscreen)setFullscreen(false) else {
                             viewingBox?.visibility=View.GONE
@@ -2737,8 +3220,9 @@ class MainActivity : Activity() {
         val isCustom=cfg.getBoolean("custom",false)
         // Prior builds called the fork "standard". Keep both the actual source and
         // its older playlist/EPG/bookmark/start-up namespace for upgraded installs.
-        val legacyFork=cfg.contains("custom")||File(filesDir,"playlist-standard.m3u").isFile
-        val isFork=!isCustom&&cfg.getBoolean("playlist_fork",legacyFork)
+        val savedFork=if(cfg.contains("playlist_fork"))cfg.getBoolean("playlist_fork",false)else null
+        val isFork=!isCustom&&BuiltInPlaylists.defaultFork(savedFork,cfg.contains("custom"),
+            File(filesDir,"playlist-standard.m3u").isFile,File(filesDir,"playlist-upstream.m3u").isFile)
         val legacyUrl=cfg.getString("playlist","").orEmpty()
         val catalog=cfg.getString("named_playlists",null)
         val named=if(catalog==null)buildList{
@@ -2838,7 +3322,8 @@ class MainActivity : Activity() {
             }.showWithRemote()
     }
 
-    private data class SettingsViewport(val scrollY:Int,val focusTrail:List<Int>?,val footerFocus:Boolean)
+    private data class SettingsViewport(val scrollY:Int,val focusTrail:List<Int>?,val footerFocus:Boolean,
+        val expanded:SettingsSection?)
 
     private fun settings()=settings(null,returnToShelfFooter=false)
 
@@ -2848,15 +3333,43 @@ class MainActivity : Activity() {
         fullscreenOnLiveStart=false
         var old=settingsValue()
         val settings=vbox().apply { setPadding(px(14),px(8),px(14),px(12)) }
-        fun settingsCard(title:String):LinearLayout = vbox().apply {
-            background=glass(18,224)
-            setPadding(px(12),px(9),px(12),px(9))
-            addView(text(title,17f).apply {
+        var expandedSection=restored?.expanded
+        data class SectionView(val header:Button,val body:LinearLayout)
+        val sections=LinkedHashMap<SettingsSection,SectionView>()
+        fun updateSections(){
+            for((id,section) in sections){
+                val open=expandedSection==id
+                section.body.visibility=if(open)View.VISIBLE else View.GONE
+                section.header.text=SettingsSections.header(id,open)
+                section.header.contentDescription=id.label+if(open)", раскрыто" else ", свёрнуто"
+            }
+        }
+        fun settingsCard(id:SettingsSection):LinearLayout {
+            val outer=vbox().apply {
+                background=glass(18,224)
+                setPadding(px(7),px(6),px(7),px(6))
+            }
+            val body=vbox().apply { setPadding(px(5),px(5),px(5),px(3));visibility=View.GONE }
+            val header=button(id.label){
+                expandedSection=SettingsSections.toggle(expandedSection,id)
+                updateSections()
+                sections[id]?.header?.let{target->
+                    // Closing the previous card can move the next header. Keep it on screen.
+                    target.post {
+                        target.requestRectangleOnScreen(android.graphics.Rect(0,0,target.width,target.height),true)
+                    }
+                }
+            }.apply{
+                gravity=Gravity.CENTER_VERTICAL or Gravity.START
+                textSize=17f
                 setTypeface(typeface,Typeface.BOLD)
-                setPadding(px(3),px(1),px(3),px(7))
                 if(android.os.Build.VERSION.SDK_INT>=28)isAccessibilityHeading=true
-            })
-            settings.addView(this,LinearLayout.LayoutParams(-1,-2).apply { bottomMargin=px(9) })
+            }
+            outer.addView(header,LinearLayout.LayoutParams(-1,-2))
+            outer.addView(body,LinearLayout.LayoutParams(-1,-2))
+            sections[id]=SectionView(header,body)
+            settings.addView(outer,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=px(7)})
+            return body
         }
         fun focusRing(view:View) {
             view.foreground=StateListDrawable().apply{
@@ -2890,31 +3403,29 @@ class MainActivity : Activity() {
         fun settingSpinner(view:Spinner) {
             view.minimumHeight=px(44)
         }
-        val appearanceCard=settingsCard("Оформление")
-        val controlCard=settingsCard("Просмотр и пульт")
-        val playlistCard=settingsCard("Плейлисты и каналы")
-        val guideCard=settingsCard("Телепрограмма")
-        val networkCard=settingsCard("Настройка с телефона")
-        val aboutCard=settingsCard("О приложении")
+        val playlistCard=settingsCard(SettingsSection.PLAYLISTS)
+        val guideCard=settingsCard(SettingsSection.EPG)
+        val playbackCard=settingsCard(SettingsSection.PLAYBACK)
+        val appearanceCard=settingsCard(SettingsSection.INTERFACE)
+        val controlCard=settingsCard(SettingsSection.CONTROL)
+        val networkCard=settingsCard(SettingsSection.LAN)
+        val backupCard=settingsCard(SettingsSection.BACKUP)
+        val aboutCard=settingsCard(SettingsSection.ABOUT)
+        val firstSetting=sections.getValue(SettingsSection.PLAYLISTS).header
+        updateSections()
         settingsRow(appearanceCard,40){addView(button("Значок и название"){launcherAppearance()},LinearLayout.LayoutParams(-1,-2))}
-        settingsRow(controlCard,10){addView(button("Панель плеера"){playbackPanelAppearance()},LinearLayout.LayoutParams(-1,-2))}
+        settingsRow(appearanceCard,45){addView(button("Панель плеера"){playbackPanelAppearance()},LinearLayout.LayoutParams(-1,-2))}
         val draftPlaylists=old.namedPlaylists.toMutableList()
         var persistSelectedPlaylist:(String)->Unit={}
         var syncPlaylistActions:()->Unit={}
         var persistGuideFields:(Boolean)->Unit={}
         val sourcePick=remoteReadySpinner("Источник каналов")
-        fun sourceValue()=when(sourcePick.selectedItemPosition){
-            1->"fork"
-            in 2..Int.MAX_VALUE->draftPlaylists.getOrNull(sourcePick.selectedItemPosition-2)?.id?: "default"
-            else->"default"
-        }
+        fun sourceValue()=BuiltInPlaylists.sourceAt(sourcePick.selectedItemPosition)
+            ?: draftPlaylists.getOrNull(sourcePick.selectedItemPosition-2)?.id ?: BuiltInPlaylists.MAIN
         fun updateSourceChoices(picked:String){
-            sourcePick.adapter=spinnerLabels(listOf("Стандартный список","Резервный список")+draftPlaylists.map{it.name})
-            sourcePick.setSelection(when(picked){
-                "fork"->1
-                "default"->0
-                else->draftPlaylists.indexOfFirst{it.id==picked}.let{if(it>=0)it+2 else 0}
-            })
+            sourcePick.adapter=spinnerLabels(BuiltInPlaylists.labels+draftPlaylists.map{it.name})
+            sourcePick.setSelection(BuiltInPlaylists.position(picked).takeIf{it>=0}
+                ?:draftPlaylists.indexOfFirst{it.id==picked}.let{if(it>=0)it+2 else 0})
         }
         updateSourceChoices(old.sourceId())
         settingSpinner(sourcePick)
@@ -2924,7 +3435,6 @@ class MainActivity : Activity() {
             setSelection(if(gridMode())1 else 0)
         }
         settingSpinner(layoutToggle)
-        val firstSetting=layoutToggle
         settingsRow(appearanceCard,10){
             addView(settingLabel("Вид главного экрана"))
             addView(layoutToggle)
@@ -2951,7 +3461,7 @@ class MainActivity : Activity() {
             return control
         }
         val refreshOptions=PlaylistRefreshPolicy.options
-        val refreshPick=selector(playlistCard,25,"Автообновление плейлиста",refreshOptions.map{when(it){
+        val refreshPick=selector(playlistCard,41,"Автообновление плейлиста",refreshOptions.map{when(it){
             PlaylistRefreshPolicy.EVERY_LAUNCH -> "При каждом запуске"
             PlaylistRefreshPolicy.OFF -> "Отключено"
             6,12 -> "Каждые $it ч"
@@ -2983,7 +3493,7 @@ class MainActivity : Activity() {
             isChecked=fullscreenByDefault()
         }
         styleToggle(openFullscreen)
-        settingsRow(controlCard,20){addView(openFullscreen)}
+        settingsRow(playbackCard,20){addView(openFullscreen)}
         val minimizeInsteadOfExit=CheckBox(this).apply{
             text="Сворачивать вместо выхода"
             isChecked=cfg.getBoolean("minimize_instead_of_exit",false)
@@ -3077,7 +3587,7 @@ class MainActivity : Activity() {
             }
         }
         settingSpinner(startupToggle)
-        settingsRow(playlistCard,20){
+        settingsRow(playlistCard,40){
             addView(settingLabel("При запуске этого списка"))
             addView(startupToggle)
         }
@@ -3086,7 +3596,13 @@ class MainActivity : Activity() {
             isChecked=archiveResumeEnabled()
         }
         styleToggle(rememberArchive)
-        settingsRow(controlCard,40){addView(rememberArchive)}
+        settingsRow(playbackCard,30){addView(rememberArchive)}
+        val subtitles=CheckBox(this).apply{
+            text="Субтитры"
+            isChecked=subtitlesEnabled()
+        }
+        styleToggle(subtitles)
+        settingsRow(playbackCard,40){addView(subtitles)}
         val days=listOf(0,3,7)
         val spinner=remoteReadySpinner("Обновление телепрограммы").apply{
             adapter=spinnerLabels(listOf("Только вручную","Каждые 3 дня","Раз в неделю"))
@@ -3097,42 +3613,109 @@ class MainActivity : Activity() {
             addView(settingLabel("Обновление большой телепрограммы"))
             addView(spinner)
         }
-        val guidePick=selector(guideCard,10,"Источник телепрограммы",GuideSourceOptions.labels,guideChoice(old))
-        val guideHelp=text("",13f,true).apply{maxLines=3;setPadding(0,px(4),0,px(4))}
+        val initialGuide=guideChoice(old)
+        val guideModePick=selector(guideCard,10,"Источник телепрограммы",GuideSourceOptions.modeLabels,
+            GuideSourceOptions.mode(initialGuide))
+        val guidePick=remoteReadySpinner("Вариант источника")
+        val guideVariantLabel=settingLabel("Вариант источника")
+        settingSpinner(guidePick)
+        val guideHelp=text("",13f,true).apply{maxLines=4;setPadding(0,px(4),0,px(4))}
         val useDownloadedGuide=CheckBox(this).apply{
             text="Дополнять из других загруженных телепрограмм"
             isChecked=old.guideFallback!=false
         }
         styleToggle(useDownloadedGuide)
         settingsRow(guideCard,30){addView(useDownloadedGuide)}
-        settingsRow(guideCard,11,false){
-            addView(guideHelp)
-            addView(epg)
+        val programmePreviewToggle=CheckBox(this).apply{
+            text="Показывать передачи во время обработки"
+            isChecked=guideProgrammePreviewEnabled()
         }
-        guidePick.onItemSelectedListener=object:AdapterView.OnItemSelectedListener {
+        styleToggle(programmePreviewToggle)
+        settingsRow(guideCard,31){
+            addView(programmePreviewToggle)
+            addView(settingLabel("Срабатывает со следующего обновления телепрограммы. Выключение уменьшает нагрузку."))
+        }
+        val pasteGuide=button("Вставить ссылку"){
+            val clip=getSystemService(android.content.ClipboardManager::class.java)?.primaryClip
+            val value=clip?.takeIf{it.itemCount>0}?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+            if(value.isBlank())toast("Буфер обмена пуст")else{epg.setText(value);epg.requestFocus()}
+        }
+        val saveGuide=button("Сохранить источник"){persistGuideFields(true)}
+        val guideActions=hrow().apply{
+            addView(pasteGuide,LinearLayout.LayoutParams(0,-2,1f))
+            addView(saveGuide,LinearLayout.LayoutParams(0,-2,1f))
+        }
+        val guideUrlLabel=settingLabel("Адрес XMLTV")
+        settingsRow(guideCard,11,false){
+            addView(guideVariantLabel)
+            addView(guidePick)
+            addView(guideHelp)
+            addView(guideUrlLabel)
+            addView(epg)
+            addView(guideActions)
+        }
+        var shownGuide=-1
+        var shownGuideMode=-1
+        var configuringGuideControls=false
+        var lastManual=if(initialGuide in GuideSourceOptions.manualIds)initialGuide
+            else cfg.getInt("guide_last_manual",1).takeIf{it in GuideSourceOptions.manualIds}?:1
+        var lastTeleva=if(initialGuide in GuideSourceOptions.televaIds)initialGuide
+            else cfg.getInt("guide_last_televa",17).takeIf{it in GuideSourceOptions.televaIds}?:17
+        fun showGuideChoice(choice:Int){
+            if(shownGuide==choice)return
+            shownGuide=choice
+            val manual=GuideSourceOptions.mode(choice)==GuideSourceOptions.MANUAL_MODE
+            guideHelp.text=GuideSourceOptions.options.getOrNull(choice)?.help.orEmpty()
+            epg.visibility=if(manual)View.VISIBLE else View.GONE
+            guideUrlLabel.visibility=epg.visibility
+            guideActions.visibility=if(manual)View.VISIBLE else View.GONE
+            epg.hint=if(choice==3)"Ссылка из плейлиста (или своя)" else "URL телепрограммы XMLTV"
+            epg.setText(if(manual)GuideSourceOptions.editableUrl(choice,settingsValue().epgUrl)else "")
+            epg.error=null
+        }
+        fun showGuideMode(mode:Int,preferred:Int){
+            shownGuideMode=mode
+            val ids=GuideSourceOptions.choices(mode)
+            val selected=preferred.takeIf{it in ids}?:ids.first()
+            configuringGuideControls=true
+            try{
+                guidePick.adapter=spinnerLabels(ids.map{GuideSourceOptions.labels[it]})
+                guidePick.visibility=if(mode==GuideSourceOptions.AUTO_MODE)View.GONE else View.VISIBLE
+                guideVariantLabel.visibility=guidePick.visibility
+                guidePick.setSelection(ids.indexOf(selected))
+                showGuideChoice(selected)
+            }finally{configuringGuideControls=false}
+        }
+        showGuideMode(GuideSourceOptions.mode(initialGuide),initialGuide)
+        guideModePick.onItemSelectedListener=object:AdapterView.OnItemSelectedListener{
             override fun onNothingSelected(parent:AdapterView<*>?)=Unit
             override fun onItemSelected(parent:AdapterView<*>?,view:View?,position:Int,id:Long){
-                guideHelp.text=GuideSourceOptions.options.getOrNull(position)?.help.orEmpty()
-                epg.visibility=if(position==4)View.VISIBLE else View.GONE
+                if(configuringGuideControls||position!=guideModePick.selectedItemPosition||position==shownGuideMode)return
+                showGuideMode(position,when(position){
+                    GuideSourceOptions.AUTO_MODE->0
+                    GuideSourceOptions.TELEVA_MODE->lastTeleva
+                    else->lastManual
+                })
+                persistGuideFields(false)
+            }
+        }
+        guidePick.onItemSelectedListener=object:AdapterView.OnItemSelectedListener{
+            override fun onNothingSelected(parent:AdapterView<*>?)=Unit
+            override fun onItemSelected(parent:AdapterView<*>?,view:View?,position:Int,id:Long){
+                if(configuringGuideControls||position!=guidePick.selectedItemPosition)return
+                val choice=GuideSourceOptions.choices(shownGuideMode).getOrNull(position)?:return
+                if(choice==shownGuide)return
+                showGuideChoice(choice)
                 persistGuideFields(false)
             }
         }
 
-        val epgArt=remoteReadySpinner("Логотипы телепрограммы").apply{
-            adapter=spinnerLabels(listOf("Широкие прозрачные","Квадратные тёмные"))
-            setSelection(if(cfg.getBoolean("epg_square",false))1 else 0)
-        }
-        settingSpinner(epgArt)
-        settingsRow(guideCard,31){
-            addView(settingLabel("Форма логотипов EPG.One"))
-            addView(epgArt)
-        }
         val remoteScheme=remoteReadySpinner("Кнопки при просмотре").apply{
             adapter=spinnerLabels(
                 listOf("A • каналы ↑↓, группы ←, программа →","B • каналы ←→, программа ↑, группы ↓","C • Стрелки выбирают кнопки, OK открывает панель"))
             setSelection(remoteMode())
         }
-        settingsRow(controlCard,30){addView(text("Пульт в полноэкранном эфире",14f,true))
+        settingsRow(controlCard,52){addView(text("Пульт в полноэкранном эфире",14f,true))
             settingSpinner(remoteScheme)
             addView(remoteScheme)
         }
@@ -3142,7 +3725,7 @@ class MainActivity : Activity() {
             visibility=if(remoteMode()==0)View.VISIBLE else View.GONE
         }
         styleToggle(reverseLiveVertical)
-        settingsRow(controlCard,31,false){addView(reverseLiveVertical)}
+        settingsRow(controlCard,53,false){addView(reverseLiveVertical)}
         remoteScheme.onItemSelectedListener=object:AdapterView.OnItemSelectedListener{
             override fun onItemSelected(parent:AdapterView<*>?,view:View?,position:Int,id:Long){
                 reverseLiveVertical.visibility=if(position==0)View.VISIBLE else View.GONE
@@ -3162,7 +3745,7 @@ class MainActivity : Activity() {
                 }.onFailure { toast("Откройте настройки Android → Приложения → Телева → Батарея",NoticeTone.WARNING) }
             },LinearLayout.LayoutParams(-1,-2))
         }
-        settingsRow(guideCard,42,false){addView(guideRestriction)}
+        settingsRow(guideCard,25,false){addView(guideRestriction)}
         val progressLabel=text("Телепрограмма: ожидание",14f,true)
         val guideProgress=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply {
             max=100
@@ -3174,7 +3757,7 @@ class MainActivity : Activity() {
         val guideDetailsAction=button("Подробности по источникам"){
             guideDetails.visibility=if(guideDetails.visibility==View.VISIBLE)View.GONE else View.VISIBLE
         }
-        settingsRow(guideCard,45){
+        settingsRow(guideCard,26,false){
             addView(progressLabel)
             addView(guideProgress,LinearLayout.LayoutParams(-1,px(16)))
             addView(guideDetailsAction,LinearLayout.LayoutParams(-1,-2).apply{topMargin=px(6)})
@@ -3182,7 +3765,9 @@ class MainActivity : Activity() {
         }
         fun mib(n:Long)=String.format(Locale.getDefault(),"%.1f МБ",n / (1024.0*1024))
         fun eta(n:Long)=if(n<60)"~${n} с" else "~${n/60} мин ${n%60} с"
+        var updateGuideHeader:(GuideJobs.Progress?)->Unit={}
         fun renderGuideProgress(status:GuideJobs.Progress?) {
+            updateGuideHeader(status)
             if(status==null) {
                 guideProgress.visibility=View.GONE
                 progressLabel.text="Телепрограмма: обновление не запущено"
@@ -3190,8 +3775,7 @@ class MainActivity : Activity() {
                 return
             }
             val phase=status.phase
-            val active=phase==GuideJobs.Phase.QUEUED||phase==GuideJobs.Phase.DOWNLOAD||
-                phase==GuideJobs.Phase.MATCH||phase==GuideJobs.Phase.SAVING
+            val active=GuideUiPolicy.active(phase)
             val percentage=status.takeIf{it.total>0 && (phase==GuideJobs.Phase.DOWNLOAD||phase==GuideJobs.Phase.MATCH)}
                 ?.let{(it.bytes*100L/it.total).toInt().coerceIn(0,99)}
             guideProgress.visibility=if(active)View.VISIBLE else View.GONE
@@ -3206,16 +3790,27 @@ class MainActivity : Activity() {
             val finished=status.finishedAt.takeIf{it>0}?.let {
                 SimpleDateFormat("dd.MM HH:mm",Locale.getDefault()).format(Date(it))
             }.orEmpty()
+            val ownLite=status.kinds.indexOf(GuideJobs.FeedKind.TELEVA_PRELOAD)
+            val ownMain=status.kinds.indexOf(GuideJobs.FeedKind.TELEVA_SELECTED)
+            val quickReady=ownLite>=0&&status.feeds.getOrNull(ownLite)==GuideJobs.FeedResult.UPDATED
+            val mainReady=ownMain>=0&&status.feeds.getOrNull(ownMain)==GuideJobs.FeedResult.UPDATED
+            val stage=if(active&&status.kinds.getOrNull(status.source-1)==GuideJobs.FeedKind.TELEVA_PRELOAD)
+                " · быстрая программа Lite" else if(active&&quickReady) " · Lite уже доступна, выбранная загружается" else ""
             val headline=when(phase) {
-                GuideJobs.Phase.QUEUED -> "Телепрограмма в очереди • нужна сеть"
+                GuideJobs.Phase.PREPARING -> "Подготовка к обновлению"
+                GuideJobs.Phase.QUEUED -> "Телепрограмма в очереди Android"
+                GuideJobs.Phase.CONNECTING -> "Подключение к источнику"+source
+                GuideJobs.Phase.NO_SOURCE -> if(guideChoice()==0&&isBuiltInMode(loadedMode))
+                    "Авто: в плейлисте нет ссылки на общий XMLTV. Программа по отдельным каналам доступна при наличии источника."
+                    else "Нет ссылки на телепрограмму · выберите источник или укажите URL"
                 GuideJobs.Phase.DOWNLOAD -> "Скачивание"+source+"\n"+mib(status.bytes)+
                     (if(status.total>0)" из "+mib(status.total)else" (общий размер неизвестен)")+
                     percent+(status.etaSeconds?.let{" • "+eta(it)}?:"")
                 GuideJobs.Phase.MATCH -> "Разбор и сопоставление каналов"+source+percent+
                     "\nНайдено передач: "+status.records
                 GuideJobs.Phase.SAVING -> "Сохранение телепрограммы"+source
-                GuideJobs.Phase.DONE -> (if(status.partial)"Телепрограмма обновлена частично" else "Телепрограмма обновлена")+(if(finished.isNotEmpty())": $finished" else "")
-                GuideJobs.Phase.FAILED -> (if(status.storageLimited)"Обновление отложено: место или лимит телепрограммы" else "Не удалось обновить телепрограмму")+
+                GuideJobs.Phase.DONE -> (if(mainReady)"Выбранная программа Televa-EPG обновлена" else if(status.partial)"Телепрограмма обновлена частично" else "Телепрограмма обновлена")+(if(finished.isNotEmpty())": $finished" else "")
+                GuideJobs.Phase.FAILED -> (if(quickReady&&!mainReady)"Lite доступна · выбранная программа не обновилась" else if(status.storageLimited)"Обновление отложено: место или лимит телепрограммы" else "Не удалось обновить телепрограмму")+
                     (if(finished.isNotEmpty())" ($finished)" else "")+
                     "\nПоследние загруженные данные сохранены, если они были."
             }
@@ -3226,7 +3821,10 @@ class MainActivity : Activity() {
                     GuideJobs.FeedResult.UPDATED -> "обновлён"
                     GuideJobs.FeedResult.KEPT_CACHE -> "не обновился, оставлена сохранённая программа"
                     GuideJobs.FeedResult.NO_MATCH -> "передачи для этих каналов не найдены"
-                    GuideJobs.FeedResult.TIMEOUT -> "сервер долго не отвечал"
+                    GuideJobs.FeedResult.TIMEOUT -> "истёк сетевой тайм-аут"
+                    GuideJobs.FeedResult.DEADLINE -> "истёк срок обновления; совместимый этап сохраняется, если он есть"
+                    GuideJobs.FeedResult.DISK -> "недостаточно места для индекса"
+                    GuideJobs.FeedResult.RECORD_LIMIT -> "превышен лимит передач"
                     GuideJobs.FeedResult.INCOMPLETE -> "скачивание прервалось, получен не весь файл"
                     GuideJobs.FeedResult.FAILED -> "не загрузился"
                     GuideJobs.FeedResult.RESPONSE -> "сервер отклонил загрузку или вернул неожиданный ответ"
@@ -3236,8 +3834,8 @@ class MainActivity : Activity() {
                 }
                 "$label: $detail"
             }
-            progressLabel.text=headline
-            guideDetails.text=if(outcomes.isEmpty())"Пока нет результатов по отдельным источникам." else outcomes.joinToString("\n")
+            progressLabel.text=headline+stage
+            guideDetails.text=if(phase==GuideJobs.Phase.NO_SOURCE)"Общая загрузка не запускалась. Сохранённые данные не удалены." else if(outcomes.isEmpty())"Пока нет результатов по отдельным источникам." else outcomes.joinToString("\n")
         }
         fun addSettingsAction(card:LinearLayout,order:Int,label:String,divider:Boolean=true,action:()->Unit):Button{
             val control=button(label,action=action)
@@ -3283,14 +3881,14 @@ class MainActivity : Activity() {
         addSettingsAction(playlistCard,70,"Скрытые каналы"){showHiddenChannels()}
         val installedVersion=runCatching{packageManager.getPackageInfo(packageName,0).versionName}.getOrNull()
         settingsRow(aboutCard,10){addView(settingLabel("Телева · установленная версия "+(installedVersion?:"не определена")))}
-        val lastSetting=addSettingsAction(aboutCard,20,"Проверить обновления"){appUpdates.check()}
-        addSettingsAction(playlistCard,30,"Добавить плейлист"){editNamed(null)}
-        val editPlaylistAction=addSettingsAction(playlistCard,31,"Изменить выбранный плейлист",divider=false){
+        addSettingsAction(aboutCard,20,"Проверить обновления"){appUpdates.check()}
+        addSettingsAction(playlistCard,20,"Добавить плейлист"){editNamed(null)}
+        val editPlaylistAction=addSettingsAction(playlistCard,21,"Изменить выбранный плейлист",divider=false){
             val current=draftPlaylists.firstOrNull{it.id==sourceValue()}
             if(current!=null)editNamed(current)
             else toast("Сначала выберите свой плейлист",NoticeTone.WARNING)
         }
-        val deletePlaylistAction=addSettingsAction(playlistCard,32,"Удалить свой плейлист",divider=false){
+        val deletePlaylistAction=addSettingsAction(playlistCard,22,"Удалить свой плейлист",divider=false){
             val removable=draftPlaylists.toList()
             if(removable.isEmpty()){
                 toast("Нет пользовательских плейлистов",NoticeTone.WARNING)
@@ -3320,7 +3918,7 @@ class MainActivity : Activity() {
             }
         }
         syncPlaylistActions()
-        addSettingsAction(playlistCard,33,"Импортировать M3U с устройства"){
+        addSettingsAction(playlistCard,23,"Импортировать M3U с устройства"){
             dlg.dismiss()
             val intent=Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE)
             startActivityForResult(intent,401)
@@ -3328,23 +3926,38 @@ class MainActivity : Activity() {
         var enterLan:()->Unit={}
         settingsRow(networkCard,10){addView(settingLabel("Откройте QR-код или адрес с PIN на устройстве в той же доверенной сети."))}
         addSettingsAction(networkCard,20,"Открыть настройки по локальной сети"){enterLan()}
-        addSettingsAction(playlistCard,34,"Обновить список сейчас"){
+        addSettingsAction(playlistCard,24,"Обновить список сейчас"){
             if(vpnActive()){
                 AlertDialog.Builder(this).setTitle("Подключён VPN")
                     .setMessage("Отключите VPN и снова нажмите «Обновить список сейчас».")
                     .setPositiveButton("Понятно",null).showWithRemote()
             }else{dlg.dismiss();refreshPlaylist(true)}
         }
-        addSettingsAction(guideCard,40,"Обновить телепрограмму сейчас"){
+        if(GuideJobs.isLocalGuide(applicationContext,modeKey(settingsValue())))
+            settingsRow(guideCard,39){addView(settingLabel("Локальная телепрограмма сохранена. Если настроен онлайн-источник, программа обновится как обычно; при ошибке локальные данные останутся."))}
+        addSettingsAction(backupCard,10,"Сохранить настройки и плейлисты"){dlg.dismiss();transferPicker(402,true,"Televa-settings.tbackup")}
+        addSettingsAction(backupCard,20,"Восстановить настройки и плейлисты"){dlg.dismiss();transferPicker(403,false,"")}
+        settingsRow(backupCard,5){addView(settingLabel("Зашифрованный архив: настройки, избранное, свои M3U и сохранённые ссылки. Пароль вводится только здесь."))}
+        addSettingsAction(guideCard,42,"Экспорт EPG"){dlg.dismiss();transferPicker(404,true,"Televa-guide.tepg")}
+        addSettingsAction(guideCard,43,"Импорт EPG"){dlg.dismiss();transferPicker(405,false,"")}
+        settingsRow(guideCard,41){addView(settingLabel("Поддерживаются снимок Televa (.tepg), XMLTV (.xml и .xml.gz). Формат определяется по содержимому файла. Перед импортом выберите нужный плейлист."))}
+        addSettingsAction(guideCard,24,"Обновить телепрограмму сейчас"){
             persistGuideFields(false)
-            if(!configureGuide(true))toast("Нет сохранённых источников телепрограммы",NoticeTone.WARNING)
+            if(!configureGuide(true)){
+                val ready=loadedMode.isNotBlank()&&loadedMode==modeKey(settingsValue())
+                val message=if(!ready)"Сначала дождитесь загрузки списка каналов"
+                    else if(guideChoice()==0&&isBuiltInMode(loadedMode))"Авто: нет общего XMLTV в плейлисте; программа по каналам доступна отдельно"
+                    else "Нет сохранённых источников телепрограммы"
+                toast(message,NoticeTone.WARNING)
+            }
+            // Publish the actual preparation (or existing queue/download/no-source state) immediately.
+            renderGuideProgress(GuideJobs.progress(applicationContext,loadedMode.ifBlank{modeKey(settingsValue())}))
         }
         lateinit var availabilityButton:Button
         availabilityButton=button("Проверить доступность EPG"){
             if(guideProbeWorker.isShutdown)return@button
             val current=settingsValue()
             val address=epg.text.toString().trim()
-            val square=epgArt.selectedItemPosition==1
             val liveMetadata=if(loadedMode==modeKey(current))guideUrls.toList() else emptyList()
             val localSnapshots=current.namedPlaylists.map { source ->
                 val localMode=modeKey(current.withSource(source.id))
@@ -3364,7 +3977,7 @@ class MainActivity : Activity() {
                         }
                     }.getOrDefault(emptyList())
                 }
-                val targets=GuideProbePlan.targets(square,address,liveMetadata,local,current.extraGuideUrls)
+                val targets=GuideProbePlan.targets(address,liveMetadata,local,current.extraGuideUrls,GuideSourceOptions.mode(guideChoice(current))==GuideSourceOptions.TELEVA_MODE)
                 main.post{
                     if(!dlg.isShowing||isDestroyed)return@post
                     availabilityButton.isEnabled=true
@@ -3372,7 +3985,7 @@ class MainActivity : Activity() {
                 }
             }
         }
-        settingsRow(guideCard,41,false){
+        settingsRow(guideCard,27,false){
             addView(availabilityButton)
             addView(text("Проверяет до 1 МБ с каждого встроенного и сохранённого источника, ничего не сохраняя. Для полной загрузки нажмите «Обновить телепрограмму сейчас».",13f,true))
         }
@@ -3386,7 +3999,7 @@ class MainActivity : Activity() {
                 node=parent
             }
             return SettingsViewport(shell.scrollY,trail.asReversed().takeIf{node===settings},
-                focused===dlg.getButton(AlertDialog.BUTTON_NEGATIVE))
+                focused===dlg.getButton(AlertDialog.BUTTON_NEGATIVE),expandedSection)
         }
         enterLan={
             val saved=viewport()
@@ -3397,6 +4010,45 @@ class MainActivity : Activity() {
         dlg.show()
         dlg.styleTelevaDialog()
         val footer=dlg.getButton(AlertDialog.BUTTON_NEGATIVE)
+        // Existing Done button remains the sole focusable control in its panel.
+        // Use the flexible blank space beside it; on narrow/stacked layouts the
+        // same nonfocusable label can use two lines instead of pushing Done away.
+        val footerBar=footer?.parent as? LinearLayout
+        if(footerBar!=null){
+            val spacer=(0 until footerBar.childCount).map(footerBar::getChildAt).firstOrNull{
+                it !is Button&&(it.layoutParams as? LinearLayout.LayoutParams)?.weight?.let{w->w>0f}==true
+            }
+            val spacerVisibility=spacer?.visibility
+            val badge=text("",12f,true).apply{
+                isFocusable=false;isClickable=false;isFocusableInTouchMode=false
+                gravity=Gravity.END or Gravity.CENTER_VERTICAL
+                maxLines=2;ellipsize=android.text.TextUtils.TruncateAt.END
+                minimumWidth=0;visibility=View.GONE
+                setPadding(px(4),px(2),px(8),px(2))
+            }
+            footerBar.addView(badge,LinearLayout.LayoutParams(0,-2,1f))
+            var stacked=false
+            updateGuideHeader={status->
+                val vertical=footerBar.orientation==LinearLayout.VERTICAL
+                if(vertical!=stacked){
+                    stacked=vertical
+                    badge.layoutParams=if(vertical)LinearLayout.LayoutParams(-1,-2)else LinearLayout.LayoutParams(0,-2,1f)
+                }
+                val compact=footerBar.width>0&&footerBar.width<px(370)
+                val label=GuideHeaderStatus.label(status,compact)
+                val active=label!=null
+                val desired=if(active)View.VISIBLE else View.GONE
+                if(badge.visibility!=desired)badge.visibility=desired
+                if(spacer!=null&&spacerVisibility!=null){
+                    val wanted=if(active&&!vertical)View.GONE else spacerVisibility
+                    if(spacer.visibility!=wanted)spacer.visibility=wanted
+                }
+                if(active&&badge.text.toString()!=label){
+                    badge.text=label
+                    badge.contentDescription=GuideHeaderStatus.label(status,false)
+                }
+            }
+        }
         // AlertDialog may give its default button focus before the custom body is laid out.
         // Set the starting row explicitly rather than trusting that currentFocus is null.
         fun focusSetting(target:View){
@@ -3428,9 +4080,8 @@ class MainActivity : Activity() {
                 return@setOnKeyListener true
             }
             // Holding Down ends on the last setting; a separate Down reaches Done.
-            if(code==KeyEvent.KEYCODE_DPAD_DOWN&&focused===lastSetting&&event.repeatCount>0)
-                return@setOnKeyListener true
-            val next=index+if(code==KeyEvent.KEYCODE_DPAD_DOWN)1 else -1
+            val next=SettingsSections.nextFocus(index,ordered.size,code==KeyEvent.KEYCODE_DPAD_DOWN,
+                event.repeatCount,ordered.lastOrNull()===footer)
             ordered.getOrNull(next)?.let(::focusSetting)
             true
         }
@@ -3443,7 +4094,8 @@ class MainActivity : Activity() {
                     else restored.focusTrail?.fold(settings as View?){ parent,index ->
                         (parent as? ViewGroup)?.getChildAt(index)
                     }
-                    focusSetting(saved?.takeIf{it.isShown&&it.isEnabled&&it.isFocusable}?:firstSetting)
+                    focusSetting(saved?.takeIf{it.isShown&&it.isEnabled&&it.isFocusable}
+                        ?:expandedSection?.let{sections[it]?.header}?:firstSetting)
                 }
                 shell.scrollTo(0,restored.scrollY)
             }else if(openedWithRemote){
@@ -3553,6 +4205,12 @@ class MainActivity : Activity() {
         watchBool(openFullscreen,"channel_fullscreen",false)
         watchBool(minimizeInsteadOfExit,"minimize_instead_of_exit",false)
         watchBool(rememberArchive,"archive_resume",archiveResumeEnabled())
+        watchBool(subtitles,"subtitles_enabled",SubtitlePreference.DEFAULT_ENABLED){applySubtitlePreference()}
+        watchBool(programmePreviewToggle,GuideProgrammePreviewPreference.KEY,GuideProgrammePreviewPreference.DEFAULT_ENABLED){
+            lastGuideProgrammePreview=0L
+            refreshNowNext?.invoke()
+            if(!playerFullscreen){grid?.refreshVisibleGuideMetadata()?:refreshVisibleShelfLogos(shelves)}
+        }
         watchBool(reverseLiveVertical,"reverse_live_vertical",false)
         watchPicker(remoteScheme){ position->
             reverseLiveVertical.visibility=if(position==0)View.VISIBLE else View.GONE
@@ -3574,22 +4232,28 @@ class MainActivity : Activity() {
                 cfg.edit().putBoolean(startupOptionKey(selected),resume).apply()
         }
         persistGuideFields={ warn ->
-            val selected=guidePick.selectedItemPosition
-            val value=epg.text.toString().trim()
             val current=settingsValue()
-            val valid=selected>=0&&(selected!=4||web(value))
-            if(valid){
+            val selected=GuideSourceOptions.selection(shownGuide,epg.text.toString(),current.epgUrl)
+            if(selected!=null){
                 epg.error=null
-                val option=cfg.getInt("guide_choice",guideChoice(current))
-                val address=if(selected==4)value else current.epgUrl
-                if(option!=selected||current.epgUrl!=address){
-                    cfg.edit().putInt("guide_choice",selected).putString("epg",address).apply()
-                    configureGuide(false,queueInitial=false)
-                }
-            }else if(warn&&selected==4)epg.error="Нужна ссылка HTTP или HTTPS"
+                val mode=GuideSourceOptions.mode(selected.choice)
+                val option=guideChoice(current)
+                val editor=cfg.edit()
+                if(mode==GuideSourceOptions.MANUAL_MODE){lastManual=selected.choice;editor.putInt("guide_last_manual",lastManual)}
+                if(mode==GuideSourceOptions.TELEVA_MODE){lastTeleva=selected.choice;editor.putInt("guide_last_televa",lastTeleva)}
+                if(option!=selected.choice||current.epgUrl!=selected.customUrl){
+                    editor.putInt("guide_choice",selected.choice).putString("epg",selected.customUrl).apply()
+                    // Cancel the former feed's in-flight epoch immediately on own-source changes.
+                    if(mode==GuideSourceOptions.TELEVA_MODE||GuideSourceOptions.mode(option)==GuideSourceOptions.TELEVA_MODE)
+                        GuideJobs.suspendForPlaceholder(applicationContext)
+                    configureGuide(false,queueInitial=mode==GuideSourceOptions.TELEVA_MODE)
+                }else editor.apply()
+                if(selected.choice!=shownGuide)showGuideMode(mode,selected.choice)
+                if(warn)toast("Источник сохранён")
+            }else if(warn)epg.error="Нужна ссылка HTTP или HTTPS"
         }
         epg.onFocusChangeListener=View.OnFocusChangeListener{ _,hasFocus->
-            if(!hasFocus&&dlg.isShowing&&!rebuilding)persistGuideFields(true)
+            if(!hasFocus&&dlg.isShowing&&!rebuilding)persistGuideFields(false)
         }
         epg.setOnEditorActionListener{ _,action,event ->
             val done=action==android.view.inputmethod.EditorInfo.IME_ACTION_DONE || action==android.view.inputmethod.EditorInfo.IME_ACTION_GO ||
@@ -3603,13 +4267,6 @@ class MainActivity : Activity() {
             val value=days.getOrNull(position)
             if(value!=null&&value!=cfg.getInt("guide_days",3)){
                 cfg.edit().putInt("guide_days",value).apply()
-                configureGuide(false,queueInitial=false)
-            }
-        }
-        watchPicker(epgArt){ position->
-            val square=position==1
-            if(square!=cfg.getBoolean("epg_square",false)){
-                cfg.edit().putBoolean("epg_square",square).apply()
                 configureGuide(false,queueInitial=false)
             }
         }
@@ -3716,8 +4373,13 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
         super.onActivityResult(requestCode,resultCode,data)
         if(requestCode==TelevaUpdater.REQUEST_UNKNOWN_SOURCE){appUpdates.permissionReturned();return}
-        if(requestCode!=401||resultCode!=RESULT_OK)return
+        if(resultCode!=RESULT_OK)return
         val uri=data?.data?:return
+        if(requestCode in 402..405){
+            if(uri.scheme!="content"){toast("Файл должен быть передан через безопасный выбор или «Поделиться»",NoticeTone.ERROR);return}
+            handleTransferResult(requestCode,uri);return
+        }
+        if(requestCode!=401)return
         note.text="Читаю плейлист…"
         worker.execute{
             val ok=runCatching{
@@ -3741,6 +4403,229 @@ class MainActivity : Activity() {
                     refreshPlaylist(false)
                 }else toast(if(old.namedPlaylists.size>=NamedTvPlaylist.LIMIT)"Достигнут предел количества плейлистов"
                     else "Файл не распознан как список каналов",NoticeTone.ERROR)
+            }
+        }
+    }
+
+    private fun transferPicker(code:Int,create:Boolean,name:String){
+        if(transferBusy){toast("Дождитесь завершения переноса",NoticeTone.WARNING);return}
+        val folder=LocalTransferStore.destination(applicationContext)
+        val choices=if(create)arrayOf("Системный выбор файла","Сохранить в $folder")
+            else arrayOf("Системный выбор файла","Другой файловый менеджер","Сохранённые Телевой файлы")
+        fun localExport(){
+            val warning=if(Build.VERSION.SDK_INT<29)"\nНа старом Android это папка приложения; при его удалении файлы могут исчезнуть." else ""
+            AlertDialog.Builder(this).setTitle("Сохранить в папку Телевы")
+                .setMessage("Папка: $folder$warning")
+                .setNegativeButton("Отмена",null)
+                .setPositiveButton("Продолжить"){_,_->handleTransfer(code,null){write->LocalTransferStore.save(applicationContext,code,write)}}
+                .showWithRemote()
+        }
+        fun fileManager(){
+            val intent=Intent(Intent.ACTION_GET_CONTENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            try{startActivityForResult(intent,code)}
+            catch(_:Exception){showOwnTransferFiles(code)}
+        }
+        fun system(){
+            val intent=Intent(if(create)Intent.ACTION_CREATE_DOCUMENT else Intent.ACTION_OPEN_DOCUMENT)
+                .setType(if(create)"application/octet-stream" else "*/*").addCategory(Intent.CATEGORY_OPENABLE)
+            if(create)intent.putExtra(Intent.EXTRA_TITLE,name)
+            try{startActivityForResult(intent,code)}
+            catch(_:android.content.ActivityNotFoundException){if(create)localExport()else fileManager()}
+            catch(_:SecurityException){if(create)localExport()else fileManager()}
+        }
+        AlertDialog.Builder(this).setTitle(if(create)"Куда сохранить файл?" else "Откуда открыть файл?")
+            .setItems(choices){_,index->
+                if(index==0)system()
+                else if(create)localExport()
+                else if(index==1)fileManager()
+                else showOwnTransferFiles(code)
+            }.setNegativeButton("Отмена",null).showWithRemote()
+    }
+
+    private fun showOwnTransferFiles(code:Int){
+        transferWork("Ищу сохранённые файлы",{LocalTransferStore.list(applicationContext,code)}){result->
+            val files=result.getOrDefault(emptyList())
+            if(files.isEmpty()){
+                AlertDialog.Builder(this).setTitle("Сохранённых файлов пока нет")
+                    .setMessage("Выберите файл через системный или другой файловый менеджер. Если выбора файлов нет, в файловом менеджере нажмите «Открыть с помощью» или «Поделиться» → Импорт в Телеву.")
+                    .setPositiveButton("Понятно",null).showWithRemote()
+            }else AlertDialog.Builder(this).setTitle("Сохранённые Телевой файлы")
+                .setItems(files.map{it.name}.toTypedArray()){_,index->
+                    val saved=files.getOrNull(index)?:return@setItems
+                    handleTransfer(code,{LocalTransferStore.open(applicationContext,saved,code)},null)
+                }.setNegativeButton("Отмена",null).showWithRemote()
+        }
+    }
+
+    private fun offerIncomingTransfer(incoming:Intent?){
+        if(incoming?.action!=TransferImportActivity.ACTION_IMPORT)return
+        val uri=incoming.data
+        val granted=incoming.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION!=0
+        incoming.action=null;incoming.data=null
+        if(uri?.scheme!="content"||!granted||transferBusy){
+            toast("Файл не открыт. Повторите через «Поделиться» после завершения переноса.",NoticeTone.WARNING);return
+        }
+        AlertDialog.Builder(this).setTitle("Открыть файл в Телеве?")
+            .setMessage("Файл передан выбранным вами приложением. Сначала проверю формат. Настройки не заменяются без подтверждения, зашифрованный архив потребует пароль.")
+            .setNegativeButton("Отмена",null)
+            .setPositiveButton("Проверить"){_,_->
+                val source={contentResolver.openInputStream(uri)?:error("Cannot open input")}
+                transferWork("Проверяю тип файла",{source().buffered().use{IncomingTransferKind.detect(it)}}){result->
+                    val code=result.getOrNull()
+                    if(code==null)toast("Неизвестный или повреждённый формат файла",NoticeTone.ERROR)
+                    else if(code==405&&(loadedMode.isBlank()||loadedMode!=modeKey(settingsValue())))
+                        toast("Сначала выберите и загрузите нужный плейлист, затем откройте файл ещё раз",NoticeTone.WARNING)
+                    else handleTransfer(code,source,null)
+                }
+            }.showWithRemote()
+    }
+
+    /** Password entered locally. A short nonempty password is permitted after explicit warning. */
+    private fun transferPassword(create:Boolean,action:(CharArray)->Unit){
+        val shell=vbox()
+        fun field(hint:String)=EditText(this).apply{
+            this.hint=hint;inputType=android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            filters=arrayOf(android.text.InputFilter.LengthFilter(1024));isSingleLine=true
+            shell.addView(this,LinearLayout.LayoutParams(-1,-2))
+        }
+        val password=field("Пароль")
+        val repeat=if(create)field("Повторите пароль")else null
+        shell.addView(text("Лучше длинный пароль. Без него зашифрованный архив невозможно восстановить.",13f,true))
+        val dlg=AlertDialog.Builder(this).setTitle(if(create)"Защита архива" else "Пароль архива").setView(shell)
+            .setNegativeButton("Отмена",null).setPositiveButton("Продолжить",null).create()
+        dlg.show();dlg.styleTelevaDialog()
+        dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
+            val chars=CharArray(password.text.length){password.text[it]}
+            if(chars.isEmpty()){password.error="Введите пароль";return@setOnClickListener}
+            if(repeat!=null&&(repeat.text.length!=chars.size||chars.indices.any{repeat.text[it]!=chars[it]})){
+                chars.fill('\u0000');repeat.error="Пароли не совпадают";return@setOnClickListener
+            }
+            password.text.clear();repeat?.text?.clear();dlg.dismiss()
+            if(create&&chars.size<8)AlertDialog.Builder(this).setTitle("Короткий пароль")
+                .setMessage("Такой пароль легко подобрать. Продолжить с ним?")
+                .setNegativeButton("Отмена"){_,_->chars.fill('\u0000')}
+                .setPositiveButton("Продолжить"){_,_->action(chars)}
+                .setOnCancelListener{chars.fill('\u0000')}.showWithRemote()
+            else action(chars)
+        }
+    }
+
+    private fun <T> transferWork(label:String,work:()->T,done:(Result<T>)->Unit){
+        if(transferBusy)return
+        transferBusy=true
+        val dialog=AlertDialog.Builder(this).setTitle(label).setMessage("Подождите, данные обрабатываются локально.")
+            .setCancelable(false).create()
+        dialog.show();dialog.styleTelevaDialog()
+        transferWorker.execute{
+            val result=runCatching(work)
+            main.post{
+                transferBusy=false
+                if(isDestroyed){(result.getOrNull() as? java.io.Closeable)?.close();return@post}
+                dialog.dismiss();done(result)
+            }
+        }
+    }
+
+    private fun handleTransferResult(code:Int,uri:android.net.Uri){
+        if(code==402||code==404)handleTransfer(code,null){write->
+            val records=(contentResolver.openOutputStream(uri,"wt")?:error("Cannot open output")).use(write)
+            LocalTransferStore.Receipt(records,null)
+        }else handleTransfer(code,{contentResolver.openInputStream(uri)?:error("Cannot open input")},null)
+    }
+
+    private fun handleTransfer(code:Int,read:(()->java.io.InputStream)?,
+        export:(((java.io.OutputStream)->Int)->LocalTransferStore.Receipt)?){
+        val context=applicationContext
+        fun failed(){toast("Файл не удалось обработать: проверьте формат, пароль, свободное место и выбранный плейлист.",NoticeTone.ERROR)}
+        fun input()=read?.invoke()?:error("Cannot open input")
+        fun output(write:(java.io.OutputStream)->Int)=export?.invoke(write)?:error("Cannot open output")
+        fun saved(receipt:LocalTransferStore.Receipt,label:String){
+            if(receipt.path==null)toast(label)
+            else AlertDialog.Builder(this).setTitle(label).setMessage("Файл: "+receipt.path)
+                .setPositiveButton("Готово",null).showWithRemote()
+        }
+        when(code){
+            402 -> transferPassword(true){password->
+                val snapshot=settingsValue()
+                transferWork("Сохраняю резервную копию",{
+                    try{output{SettingsTransfer.export(context,snapshot,it,password)}}finally{password.fill('\u0000')}
+                }){r->r.onSuccess{saved(it,"Резервная копия сохранена")}.onFailure{failed()}}
+            }
+            403 -> transferPassword(false){password->
+                transferWork("Проверяю резервную копию",{
+                    try{input().use{SettingsTransfer.prepare(context,it,password)}}finally{password.fill('\u0000')}
+                }){result->
+                    val prepared=result.getOrNull()?:run{failed();return@transferWork}
+                    AlertDialog.Builder(this).setTitle("Восстановить настройки?")
+                        .setMessage("Архив проверен. Своих плейлистов: ${prepared.playlists}. Текущие настройки и список своих плейлистов будут заменены. После восстановления обновление будет работать согласно вашим настройкам.")
+                        .setNegativeButton("Отмена"){_,_->prepared.close()}
+                        .setOnCancelListener{prepared.close()}
+                        .setPositiveButton("Восстановить"){_,_->
+                            // Cancel old scheduled/in-flight work before the local journaled commit.
+                            loadEpoch++;coldLaunchProfile=null;fullscreenOnLiveStart=false
+                            if(playing!=null)stopInlinePlayback(false)
+                            restoreCommitInProgress=true
+                            TvLogoLoader.setNetworkAllowed(false)
+                            GuideJobs.suspendForPlaceholder(context)
+                            PlaylistBackgroundUpdate.configure(context,modeKey(settingsValue()),null,false,0)
+                            transferWork("Восстанавливаю настройки",{
+                                prepared.use{SettingsTransfer.commit(context,it)}
+                            }){r->
+                                restoreCommitInProgress=false
+                                if(r.isSuccess){
+                                    list=emptyList();guideUrls=emptyList();loadedMode=""
+                                    recents.clear();recents.addAll(cfg.getString("recents","").orEmpty().lineSequence().filter(String::isNotBlank).toList())
+                                    favorites.clear();favorites.addAll(cfg.getStringSet("favorites",emptySet()).orEmpty())
+                                    syncOfflineTransferPolicy(refreshVisible=false)
+                                    makeScreen();redraw();refreshPlaylist(false,coldLaunch=true)
+                                    toast("Настройки восстановлены")
+                                }else{syncOfflineTransferPolicy();tunePlaylistJob();configureGuide(false,queueInitial=false);failed()}
+                            }
+                        }.showWithRemote()
+                }
+            }
+            404 -> {
+                val key=loadedMode.takeIf{it.isNotBlank()&&it==modeKey(settingsValue())}?:run{failed();return}
+                fun export(password:CharArray?){
+                    transferWork("Экспортирую телепрограмму",{
+                        try{output{GuideJobs.exportSnapshot(context,key,it,password)}}finally{password?.fill('\u0000')}
+                    }){r->r.onSuccess{saved(it,"Программа сохранена: ${it.records} записей")}.onFailure{failed()}}
+                }
+                AlertDialog.Builder(this).setTitle("Перенести скачанную телепрограмму")
+                    .setMessage("В файл попадут названия каналов, время, передачи и описания. Без ссылок, токенов, логотипов и кодов архива.")
+                    .setNegativeButton("Отмена",null)
+                    .setNeutralButton("С паролем"){_,_->transferPassword(true){export(it)}}
+                    .setPositiveButton("Без пароля"){_,_->export(null)}.showWithRemote()
+            }
+            405 -> {
+                val key=loadedMode.takeIf{it.isNotBlank()&&it==modeKey(settingsValue())}?:run{failed();return}
+                val channels=list.toList()
+                val ids=channels.flatMap{listOfNotNull(it.tvgId,it.weekId)}.toSet()
+                val names=channels.flatMap{listOfNotNull(it.tvgName,it.name)}.toSet()
+                fun import(kind:GuideImportFormat.Kind,password:CharArray?){
+                    transferWork("Импортирую телепрограмму",{
+                        try{input().buffered().use{stream->
+                            // Recheck the opened stream itself before admitting data;
+                            // a changed document after the password prompt cannot switch routes.
+                            require(GuideImportFormat.detect(stream)==kind)
+                            GuideJobs.importLocalGuide(context,key,stream,kind.xml,password,ids,names){
+                                !isDestroyed&&loadedMode==key&&modeKey(settingsValue())==key
+                            }
+                        }}finally{password?.fill('\u0000')}
+                    }){r->r.onSuccess{
+                        syncOfflineTransferPolicy();redraw()
+                        // Keep the imported guide immediately; only restore normal configured periodic
+                        // jobs, with no forced first download as a side effect of import.
+                        configureGuide(false,queueInitial=false)
+                        toast("Локальная телепрограмма: $it записей")
+                    }.onFailure{failed()}}
+                }
+                transferWork("Проверяю тип файла",{input().buffered().use{GuideImportFormat.detect(it)}}){r->
+                    val kind=r.getOrNull()
+                    if(kind==null)failed()
+                    else if(kind.needsPassword)transferPassword(false){import(kind,it)}else import(kind,null)
+                }
             }
         }
     }
@@ -3857,6 +4742,7 @@ class MainActivity : Activity() {
         val previous=if(loadedMode==key&&list.isNotEmpty())TvPlaylist(list,guideUrls) else null
         val existing=previous.takeUnless{reparseCached}
         val mergeSuffixes=channelMergeSuffixes()
+        if(list.isEmpty())note.text="Загрузка списка каналов…"
         playlistWorker.execute{
             val stored=File(filesDir,if(key=="imported"||key.startsWith("imported-"))key+".m3u" else "playlist-"+key+".m3u")
             val url=playlistSourceUrl(s)
@@ -3873,10 +4759,12 @@ class MainActivity : Activity() {
                     parse(synchronized(playlistStorageLock){android.util.AtomicFile(stored).openRead().use{readText(it)}})
                 else null
             }.onFailure{android.util.Log.w("EvaTv","Local playlist parse: "+it.javaClass.simpleName)}.getOrNull()
-            val bundled=if(cache==null&&isBuiltInMode(key))runCatching{
-                val asset=if(key=="standard")"catalog/backup.m3u" else "catalog/upstream.m3u"
+            // The public, sanitized starter belongs only to the main built-in source.
+            // Existing disk cache or a user-selected alternative always takes priority.
+            val starterAsset=StarterCatalogue.asset(key,s.custom,cache!=null)
+            val bundled=starterAsset?.let{asset->runCatching{
                 assets.open(asset).use{parse(readText(it))}
-            }.onFailure{android.util.Log.w("EvaTv","Bundled playlist: "+it.javaClass.simpleName)}.getOrNull() else null
+            }.onFailure{android.util.Log.w("EvaTv","Bundled playlist: "+it.javaClass.simpleName)}.getOrNull()}
             val usable=cache?:bundled?:previous
             val cacheAge=if(stored.isFile)System.currentTimeMillis()-stored.lastModified() else -1L
             main.post catalogue@{
@@ -3900,7 +4788,7 @@ class MainActivity : Activity() {
                             val value=parse(body)
                             require(PlaylistRefreshPolicy.acceptReplacement(s.custom,usable?.channels?.size,value.channels.size))
                             if(ticket!=loadEpoch)return@network
-                            synchronized(playlistStorageLock){writePrivate(stored,body)}
+                            synchronized(playlistStorageLock){if(ticket!=loadEpoch)return@network;writePrivate(stored,body)}
                             value
                         }.onFailure{android.util.Log.w("EvaTv","Playlist refresh: "+it.javaClass.simpleName)}.getOrNull()
                         main.post result@{
@@ -3936,8 +4824,12 @@ class MainActivity : Activity() {
         loadedMode=key
         list=p.channels
         guideUrls=p.guideUrls
+        // A changed catalogue will bind its own rows after policy sync; do not
+        // retry the previously visible playlist's logo requests in the meantime.
+        val logosUnlocked=syncOfflineTransferPolicy(refreshVisible=false)
         note.text=""
         if(needsList)redraw()
+        if(logosUnlocked)invalidateVisibleLogos()
         startupListReady=true
         maybeResumeStartup()
         if(needsGuide)configureGuide(false)
@@ -4012,32 +4904,43 @@ class MainActivity : Activity() {
         s:LocalTvSettings, selected:Int=guideChoice(s), square:Boolean=cfg.getBoolean("epg_square",false),
         customUrl:String=s.epgUrl,
     ):List<String>{
-        if(selected>=6)return listOfNotNull(GuideSourceOptions.manualUrl(selected,square))
-            .filter{GuideHttpPolicy.checkedUri(it)!=null}
         val fromPlaylist=if(loadedMode==modeKey(s))guideUrls else emptyList()
-        val one=if(square)"https://cdn.epg.one/epg.xml.gz" else "https://cdn.epg.one/epg2.xml.gz"
-        val candidates=when (selected) {
-            0 -> if(s.custom) listOf(one)+fromPlaylist else fromPlaylist
-            1 -> listOf(one)
-            2 -> listOf(GuideJobs.FALLBACK)
-            3 -> fromPlaylist
-            4 -> listOf(customUrl)+s.extraGuideUrls
-            5 -> listOf(GuideJobs.LOGANET)
-            else -> emptyList()
-        }
+        val candidates=GuideSourceOptions.sources(selected,s.custom,square,fromPlaylist,customUrl,s.extraGuideUrls)
         return GuideJobs.uniqueFeeds(candidates.filter{GuideHttpPolicy.checkedUri(it)!=null}).take(4)
     }
 
     private fun configureGuide(force:Boolean,queueInitial:Boolean=true):Boolean{
         val s=settingsValue()
+        val selected=guideChoice(s)
         if(loadedMode.isBlank()||loadedMode!=modeKey(s))return false
         val urls=selectedGuideSources(s)
         val channels=list
         val key=loadedMode; val days=cfg.getInt("guide_days",3)
-        worker.execute {
-            val ids=channels.flatMap{listOfNotNull(it.tvgId,it.weekId)}.toSet()
-            val names=channels.flatMap{listOfNotNull(it.tvgName,it.name)}.toSet()
-            GuideJobs.configure(applicationContext,key,urls,ids,days,force,channelNames=names,queueInitial=queueInitial)
+        val preparation=if(force&&urls.isNotEmpty())GuideJobs.beginExplicitPreparation(key)else null
+        if(force&&urls.isEmpty())GuideJobs.noFullSource(key)
+        try{
+            worker.execute {
+                if(guideChoice(settingsValue())!=selected || modeKey(settingsValue())!=key){
+                    GuideJobs.endExplicitPreparation(key,preparation);return@execute
+                }
+                try{
+                    val ids=channels.flatMap{listOfNotNull(it.tvgId,it.weekId)}.toSet()
+                    val names=channels.flatMap{listOfNotNull(it.tvgName,it.name)}.toSet()
+                    GuideJobs.configure(applicationContext,key,urls,ids,days,force,channelNames=names,queueInitial=queueInitial,
+                        televa=GuideSourceOptions.mode(selected)==GuideSourceOptions.TELEVA_MODE)
+                    val latest=guideChoice(settingsValue())
+                    if((latest!=selected||modeKey(settingsValue())!=key)&&
+                        (GuideSourceOptions.mode(selected)==GuideSourceOptions.TELEVA_MODE||GuideSourceOptions.mode(latest)==GuideSourceOptions.TELEVA_MODE))
+                        GuideJobs.suspendForPlaceholder(applicationContext)
+                }catch(e:Exception){GuideJobs.reportFailure(e)}
+                finally{
+                    // Any marker left by an unavailable scheduler or failed config is a real failure,
+                    // but a newer queue/connect/download request is never overwritten.
+                    GuideJobs.endExplicitPreparation(key,preparation,failed=true)
+                }
+            }
+        }catch(_:java.util.concurrent.RejectedExecutionException){
+            GuideJobs.endExplicitPreparation(key,preparation,failed=true);return false
         }
         return urls.isNotEmpty()
     }
@@ -4063,10 +4966,10 @@ class MainActivity : Activity() {
         catch(e:Exception){atomic.failWrite(stream);throw e}
     }
 
-    private fun bookmarkKey(c:TvChannel,p:TvProgramme):String? {
+    private fun bookmarkKey(c:TvChannel,p:TvProgramme,timeArchive:Boolean=false):String? {
         val settings=settingsValue()
         if(loadedMode!=modeKey(settings))return null
-        return ArchiveBookmarkRules.keyFor(startupProfile(settings),liveId(c),p.startMs,p.stopMs)
+        return ArchiveBookmarkRules.keyFor(startupProfile(settings),liveId(c)+(if(timeArchive)"\u0000hour" else ""),p.startMs,p.stopMs)
     }
 
     private fun clearArchivePosition() {
@@ -4120,16 +5023,18 @@ class MainActivity : Activity() {
             resume={if(stillCurrent()){jumpArchive(stored.position,true)}})
     }
 
-    private fun open(c:TvChannel,programme:TvProgramme?=null,startup:Boolean=false,explicitArchiveStart:Long?=null,allowInProgressArchive:Boolean=false){
+    private fun open(c:TvChannel,programme:TvProgramme?=null,startup:Boolean=false,explicitArchiveStart:Long?=null,allowInProgressArchive:Boolean=false,timeArchive:Boolean=false,
+                     boundaryMove:ArchiveBoundaryPolicy.Move?=null,archivePlayAfter:Boolean=true){
         if(identity(c) in hiddenIds)return
         clearChannelNumber()
         coldLaunchProfile=null
         fullscreenOnLiveStart=false
         val isArchive=programme!=null
-        val viable=if(programme!=null) IptvData.archiveSources(c,programme,System.currentTimeMillis(),allowInProgress=allowInProgressArchive)
+        val archiveNow=System.currentTimeMillis()
+        val viable=if(boundaryMove!=null)boundaryMove.sources else if(programme!=null) { if(timeArchive) TimeArchivePolicy.sources(c,programme,archiveNow) else IptvData.archiveSources(c,programme,archiveNow,allowInProgress=allowInProgressArchive) }
             else c.urls.mapIndexedNotNull { i,u -> u.takeIf(::web)?.let{it to i} }.distinctBy{it.first}
         if(viable.isEmpty()){toast(if(isArchive)"Для передачи нет поддерживаемой ссылки архива" else "В списке нет прямого потока для этого канала",NoticeTone.WARNING);return}
-        val bookmark=programme?.let{bookmarkKey(c,it)}
+        val bookmark=programme?.let{bookmarkKey(c,it,timeArchive)}
         if(explicitArchiveStart==null||archiveBookmarkKey!=bookmark)saveArchivePosition()
         if(bookmark!=null&&explicitArchiveStart==null&&archiveResumeEnabled()) {
             val position=ArchiveBookmarkRules.decode(archiveBookmarks.getString(bookmark,null),
@@ -4138,20 +5043,25 @@ class MainActivity : Activity() {
                 archiveResumePrompt(programme.title,position,
                     restart={
                         archiveBookmarks.edit().remove(bookmark).apply()
-                        open(c,programme,explicitArchiveStart=0L)
+                        open(c,programme,explicitArchiveStart=0L,allowInProgressArchive=allowInProgressArchive,timeArchive=timeArchive)
                     },
-                    resume={open(c,programme,explicitArchiveStart=position)})
+                    resume={open(c,programme,explicitArchiveStart=position,allowInProgressArchive=allowInProgressArchive,timeArchive=timeArchive)})
                 return
             }
         }
+        livePause=null
         archiveBookmarkKey=bookmark
         archiveStartMs=if(isArchive)explicitArchiveStart?:0L else 0L
-        playing=c;archive=isArchive;playingArchiveProgramme=programme;retried=false
-        archiveNextProgramme=null;archiveGuideGeneration++
+        stopLiveRecovery();liveRecovery.reset()
+        playing=c;archive=isArchive;archiveByTime=isArchive&&timeArchive;playingArchiveProgramme=programme;retried=false
+        archiveNextProgramme=null;archiveManualPrevious=null;archiveManualNext=null;archiveGuideGeneration++
         if(programme!=null)lookupNextArchive(c,programme)
         if(playerFullscreen&&!channelRemote())setFullscreen(true)
         grid?.markPlaying(c)
         val activeSettings=settingsValue()
+        val aspectProfile=startupProfile(activeSettings).takeIf{loadedMode==modeKey(activeSettings)}?:loadedMode
+        playingAspectKey=ChannelAspectPreferences.channelKey(aspectProfile,liveId(c))
+        applyChannelAspect()
         playingProfile=startupProfile(activeSettings).takeIf{!isArchive&&loadedMode==modeKey(activeSettings)}
         fullscreenOnLiveStart=startup&&playingProfile!=null
         viewingBox?.visibility=View.VISIBLE
@@ -4170,7 +5080,7 @@ class MainActivity : Activity() {
         now.text=if(archive)c.name+" · "+programme?.title else c.name
         val fast=!archive&&sources.size>1
         val public=fast&&(isBuiltInMode(loadedMode)||LiveStartProbe.isPublicLoganet(activeSettings.playlistUrl))
-        playSource(0,fastLiveStartup=fast,raceAlternate=public,probeDelay=if(preferred==null)0L else 900L)
+        playSource(0,playArchive=archivePlayAfter,fastLiveStartup=fast,raceAlternate=public,probeDelay=if(preferred==null)0L else 900L)
     }
 
     private fun warmLiveAlternates(token:Int,start:Long,p:ExoPlayer,first:Int){
@@ -4215,9 +5125,14 @@ class MainActivity : Activity() {
     private fun playSource(i:Int, archiveTarget:Long?=null, playArchive:Boolean=true,
                            fastLiveStartup:Boolean=false,raceAlternate:Boolean=false,probeDelay:Long=0L){
         if(i !in sources.indices)return
+        cancelHiddenSeek()
+        stopLiveRecovery(clear=archive)
+        livePause=null
+        playbackPanel?.cancelTimelinePreview()
         activeSource=i; archiveBlocked=false; val token=++playbackEpoch;gotFrame=false
         liveFastAttempt=fastLiveStartup&&!archive&&sources.size>1
         val beganAt=SystemClock.elapsedRealtime()
+        if(!archive){liveRecovery.begin(beganAt);setLiveStatus("Загрузка…")}
         val p=player?:ExoPlayer.Builder(
             this,
             androidx.media3.exoplayer.DefaultRenderersFactory(this).setExtensionRendererMode(
@@ -4238,11 +5153,41 @@ class MainActivity : Activity() {
             )
         ).setSeekBackIncrementMs(10_000L).setSeekForwardIncrementMs(30_000L).build().also{ ex ->
             ex.setHandleAudioBecomingNoisy(true)
-            player=ex;video.player=ex
+            ex.addAnalyticsListener(object:androidx.media3.exoplayer.analytics.AnalyticsListener{
+                override fun onVideoDecoderInitialized(eventTime:androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,decoderName:String,initializedTimestampMs:Long,initializationDurationMs:Long){
+                    if(player===ex)videoDecoderInfo=describeVideoDecoder(decoderName)
+                }
+                override fun onVideoDecoderReleased(eventTime:androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,decoderName:String){
+                    if(player===ex)videoDecoderInfo=null
+                }
+            })
+            applySubtitlePreference(ex)
+            player=ex;applyChannelAspect();video.player=ex
             ex.addListener(object:Player.Listener {
-                override fun onPlayerError(error:PlaybackException){val captured=playbackEpoch;main.post{failSource(captured)}}
+                override fun onPlayerError(error:PlaybackException){
+                    if(player===ex&&error.errorCode in listOf(PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                        PlaybackException.ERROR_CODE_DECODING_FAILED,PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED))
+                        video.fallbackAfterDecoderError(ex)
+                    val captured=playbackEpoch
+                    val code=generateSequence<Throwable>(error){it.cause?.takeUnless{c->c===it}}
+                        .take(8).filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>().firstOrNull()?.responseCode
+                    val permanent=code in listOf(401,403)||error.errorCode in 6000..6999||
+                        error.errorCode==PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
+                    main.post{if(player===ex&&ex.playerError===error)failSource(captured,permanent)}
+                }
+                override fun onPlayWhenReadyChanged(playWhenReady:Boolean,reason:Int){
+                    if(ex!==player||archive||!allowPlay||suppressLivePauseSignal||reason!=Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)return
+                    if(!playWhenReady&&(liveRetryTask!=null||ex.playerError==null&&ex.playbackState!=Player.STATE_IDLE&&
+                        ex.playbackState!=Player.STATE_ENDED))captureLivePause(ex)
+                    if(playWhenReady&&livePause!=null){
+                        ex.pause()
+                        resumeLivePause()
+                    }
+                }
                 override fun onRenderedFirstFrame(){
+                    if(player!==ex)return
                     gotFrame=true
+                    if(!archive)setLiveStatus(null)
                     val c=playing ?: return
                     rememberWorkingLiveSource()
                     rememberLivePlayback()
@@ -4257,6 +5202,11 @@ class MainActivity : Activity() {
                 }
                 override fun onEvents(player:Player,events:Player.Events){syncArchiveControls();syncPlaybackScreenOn()}
                 override fun onPlaybackStateChanged(state:Int){
+                    if(player!==ex)return
+                    if(!archive&&state==Player.STATE_ENDED&&liveCandidate(ex)&&ex.playWhenReady){
+                        val e=playbackEpoch;main.post{if(player===ex&&ex.playbackState==Player.STATE_ENDED)failSource(e)}
+                    }
+                    if(!archive&&state==Player.STATE_BUFFERING&&livePause==null&&ex.playWhenReady&&liveCandidate(ex))setLiveStatus("Загрузка…")
                     if(archive&&state==Player.STATE_ENDED&&archiveWindowAtReady!=null) {
                         advanceArchiveIfReady(ended=true)
                     }
@@ -4285,7 +5235,7 @@ class MainActivity : Activity() {
                             if(allowPlay&&archivePlayAtReady)ex.play()
                         }
                     }
-                    if(state==Player.STATE_BUFFERING){
+                    if(state==Player.STATE_BUFFERING&&(archive||!liveCandidate(ex))){
                         val e=playbackEpoch
                         main.postDelayed({if(allowPlay&&e==playbackEpoch&&player?.playbackState==Player.STATE_BUFFERING)failSource(e)},18000)
                     }
@@ -4293,6 +5243,7 @@ class MainActivity : Activity() {
             })
         }
         p.setAudioAttributes(playbackAudio,true)
+        video.setKeepContentOnPlayerReset(!archive)
         val source=sources[i]
         var uri=source.first
         archiveWindowAtReady=null
@@ -4329,12 +5280,14 @@ class MainActivity : Activity() {
         note.text="Открываю поток "+(sources[i].second+1)+"…"
         val media=item.build()
         pendingArchiveStartEpoch=if(archive)token else -1
+        applySubtitlePreference(p)
+        applyChannelAspect()
         if(archive) {
             p.pause()
             p.setMediaItem(media,0L)
         }else p.setMediaItem(media)
         p.prepare()
-        if(allowPlay&&!archive)p.play()
+        if(allowPlay&&!archive){p.play();main.removeCallbacks(liveWatch);main.postDelayed(liveWatch,2000L)}
         if(raceAlternate&&liveFastAttempt){
             if(probeDelay==0L)warmLiveAlternates(token,beganAt,p,i)
             else main.postDelayed({
@@ -4348,8 +5301,33 @@ class MainActivity : Activity() {
                 (!liveFastAttempt||p.playWhenReady))failSource(token)
         },deadline)
     }
-    private fun failSource(token:Int){
-        if(token!=playbackEpoch||isDestroyed||!allowPlay)return
+    private fun failSource(token:Int,permanent:Boolean=false){
+        if(token!=playbackEpoch||isDestroyed||!allowPlay||livePause!=null||playing==null)return
+        val live=player?.let{!archive&&liveCandidate(it)}==true
+        if(live&&sources.isNotEmpty()){
+            stopLiveRecovery(clear=false)
+            if(permanent&&!liveRecovery.markPermanent(activeSource,sources.size)){
+                playbackEpoch++
+                suppressLivePauseSignal=true
+                try{player?.let{it.pause();it.stop();it.setAudioAttributes(playbackAudio,false)}}
+                finally{suppressLivePauseSignal=false}
+                setLiveStatus("Источники недоступны · выберите поток")
+                syncPlaybackScreenOn();return
+            }
+            val next=liveRecovery.failure(activeSource,sources.size)
+            val e=++playbackEpoch
+            setLiveStatus(if(next.delayMs>=10000L)"Переподключение через ${next.delayMs/1000} с" else "Переподключение…")
+            val p=player
+            suppressLivePauseSignal=true
+            try{p?.stop()}finally{suppressLivePauseSignal=false}
+            val task=Runnable{
+                liveRetryTask=null
+                if(e==playbackEpoch&&allowPlay&&!isDestroyed&&playing!=null&&!archive&&livePause==null&&player===p)
+                    playSource(next.index,fastLiveStartup=sources.size>1)
+            }
+            liveRetryTask=task;main.postDelayed(task,next.delayMs);syncPlaybackScreenOn()
+            return
+        }
         val target=if(archive)archivePosition()else null
         val keepPlaying=!archive||(player?.playWhenReady==true||
             (archiveWindowAtReady==null&&archivePlayAtReady))
@@ -4361,7 +5339,9 @@ class MainActivity : Activity() {
             retried=true;val e=playbackEpoch
             main.postDelayed({if(e==playbackEpoch&&allowPlay)playSource(0,target,keepPlaying)},1600);return
         }
-        player?.let { it.pause();it.setAudioAttributes(playbackAudio,false) }
+        suppressLivePauseSignal=true
+        try { player?.let { it.pause();it.setAudioAttributes(playbackAudio,false) } }
+        finally { suppressLivePauseSignal=false }
         val failure=if(archive&&archiveBlocked)"Источник не отдаёт запись. Попробуй другую передачу или другой канал." else if(archive)"Архив не открылся" else "Ни один поток не открылся"
         if(!playerFullscreen)note.text=failure
         toast(failure,NoticeTone.ERROR)
@@ -4437,10 +5417,20 @@ class MainActivity : Activity() {
         val mode=loadedMode
         val token=++archiveGuideGeneration
         archiveGuideCheckedAt=SystemClock.elapsedRealtime()
+        if(archiveByTime){
+            val now=System.currentTimeMillis()
+            val zone=java.util.TimeZone.getDefault()
+            archiveNextProgramme=TimeArchivePolicy.next(channel,programme,now,zone)
+            archiveManualNext=archiveNextProgramme
+            archiveManualPrevious=TimeArchivePolicy.previous(channel,programme,now,zone)
+            return
+        }
         if(mode.isBlank()||guideLookup.isShutdown)return
         guideLookup.execute{
             val rows=GuideJobs.readFor(applicationContext,mode,channel)
             val now=System.currentTimeMillis()
+            val previousManual=ArchiveBoundaryPolicy.adjacent(rows,programme,-1)
+            val nextManual=ArchiveBoundaryPolicy.adjacent(rows,programme,1)
             val next=rows.asSequence().filter{it.startMs>programme.startMs&&it.stopMs<=now}
                 .filter{it.startMs in (programme.stopMs-2000L)..(programme.stopMs+30_000L)}
                 .minByOrNull{it.startMs}
@@ -4448,6 +5438,8 @@ class MainActivity : Activity() {
             main.post{
                 if(!isDestroyed&&archive&&archiveGuideGeneration==token&&playing===channel&&playingArchiveProgramme===programme){
                     archiveNextProgramme=next
+                    archiveManualPrevious=previousManual
+                    archiveManualNext=nextManual
                     if(player?.playbackState==Player.STATE_ENDED)advanceArchiveIfReady(ended=true)
                 }
             }
@@ -4473,31 +5465,65 @@ class MainActivity : Activity() {
         if(ended&&archiveCanReopen&&position+2_000L<archiveLength())return
         clearArchivePosition()
         if(ended){
-            open(channel,next,explicitArchiveStart=0L)
+            open(channel,next,explicitArchiveStart=0L,timeArchive=archiveByTime)
             return
         }
+        cancelHiddenSeek()
+        playbackPanel?.cancelTimelinePreview()
         playingArchiveProgramme=next
         archiveNextProgramme=null
+        archiveManualPrevious=null;archiveManualNext=null
         archiveRequestBase-=offset
         archiveStartMs=(position-offset).coerceAtLeast(0L)
-        archiveBookmarkKey=bookmarkKey(channel,next)
+        archiveBookmarkKey=bookmarkKey(channel,next,archiveByTime)
         now.text=channel.name+" · "+next.title
         lookupNextArchive(channel,next)
         updatePlaybackPanel()
     }
 
-    private fun jumpArchive(ms:Long,playAfter:Boolean?=null):Boolean {
+    private fun jumpArchive(ms:Long,playAfter:Boolean?=null,animateVisual:Boolean=false,manualBoundary:Boolean=false):Boolean {
         val p=player?:return false
         if(!canSeekArchive())return false
+        val shouldPlay=playAfter?:if(archiveWindowAtReady==null)archivePlayAtReady else p.playWhenReady
+        if(manualBoundary){
+            val channel=playing
+            val current=playingArchiveProgramme
+            val sourceIndex=sources.getOrNull(activeSource)?.second
+            if(channel!=null&&current!=null&&sourceIndex!=null){
+                val move=ArchiveBoundaryPolicy.resolve(channel,current,ms,archiveManualPrevious,archiveManualNext,
+                    System.currentTimeMillis(),sourceIndex,archiveByTime)
+                if(move!=null){
+                    // Continuous seekable windows may already contain the requested timestamp.
+                    val local=ArchiveTimelineRules.inWindow(ms,archiveWindowStart(p),p.duration)
+                    val newSource=move.sources.indexOfFirst{it.second==sourceIndex}
+                    if(archiveWindowAtReady!=null&&p.isCurrentMediaItemDynamic&&p.isCurrentMediaItemSeekable&&local!=null&&newSource>=0){
+                        saveArchivePosition()
+                        val offset=move.programme.startMs-current.startMs
+                        playingArchiveProgramme=move.programme
+                        archiveBookmarkKey=bookmarkKey(channel,move.programme,archiveByTime)
+                        archiveNextProgramme=null;archiveManualPrevious=null;archiveManualNext=null
+                        archiveRequestBase-=offset;archiveStartMs=move.offset
+                        sources=move.sources;activeSource=newSource
+                        now.text=channel.name+" · "+move.programme.title
+                        p.seekTo(local)
+                        if(shouldPlay){p.setAudioAttributes(playbackAudio,true);p.play()}else p.pause()
+                        lookupNextArchive(channel,move.programme);updatePlaybackPanel()
+                    }else open(channel,move.programme,explicitArchiveStart=move.offset,allowInProgressArchive=true,
+                        timeArchive=archiveByTime,boundaryMove=move,archivePlayAfter=shouldPlay)
+                    return true
+                }
+            }
+        }
         val target=ArchiveTimelineRules.target(ms,archiveDisplayLength())
         val windowStart=archiveWindowStart(p)
-        val shouldPlay=playAfter?:if(archiveWindowAtReady==null)archivePlayAtReady else p.playWhenReady
         archiveStartMs=target
         val local=ArchiveTimelineRules.inWindow(target,windowStart,p.duration)
         if(archiveWindowAtReady!=null&&p.isCurrentMediaItemSeekable&&local!=null){
+            if(animateVisual)playbackPanel?.animateManualSeek(target)
             p.seekTo(local)
             if(shouldPlay){p.setAudioAttributes(playbackAudio,true);p.play()} else p.pause()
         }else if(archiveCanReopen){
+            if(animateVisual)playbackPanel?.animateManualSeek(target)
             retried=false
             playSource(activeSource,target,shouldPlay)
         }else return false
@@ -4509,7 +5535,7 @@ class MainActivity : Activity() {
         if(!archive)return
         if(relative==0L)clearArchivePosition()
         val target=if(relative==0L)0L else archivePosition()+relative
-        if(!jumpArchive(target))toast("Этот источник не даёт перематывать запись",NoticeTone.WARNING)
+        if(!jumpArchive(target,animateVisual=relative!=0L,manualBoundary=relative!=0L))toast("Этот источник не даёт перематывать запись",NoticeTone.WARNING)
     }
     private fun chooseStream(){
         val c=playing?:return
@@ -4517,31 +5543,50 @@ class MainActivity : Activity() {
         if(playerFullscreen){showRemoteStreams(RemoteDock.BOTTOM);return}
         val labels=sources.mapIndexed { i,p -> IptvData.streamLabel(c,p.second)+(if(i==activeSource)" · текущий" else "")}
         AlertDialog.Builder(this).setTitle(c.name).setAdapter(pickerRows(labels)){_, i->val target=archivePosition().takeIf{archive};saveArchivePosition()
-            retried=false;playSource(i,target)}
+            retried=false;liveRecovery.reset();playSource(i,target)}
             .setNegativeButton("Назад",null).showWithRemote()
     }
     private fun resolveGuideLogo(c:TvChannel,deliver:(String?)->Unit){
         val key=loadedMode
         if(key.isBlank()||guideLookup.isShutdown){deliver(null);return}
         guideLookup.execute{
+            val preview=GuideJobs.previewRevision(key)
             val logo=GuideJobs.logoFor(applicationContext,key,c)
-            if(!isDestroyed)main.post{if(!isDestroyed&&key==loadedMode)deliver(logo)}
+            if(!isDestroyed)main.post{
+                if(!isDestroyed&&key==loadedMode)
+                    deliver(logo.takeIf{preview==GuideJobs.previewRevision(key)})
+            }
         }
     }
-    // The built-in lightweight guide is part of Auto, not of the local XMLTV fallback.
-    private fun allowQuickGuide(key:String)=isBuiltInMode(key)&&guideChoice(settingsValue())==0
+    // Ordinary logo/network policy is independent of the selected EPG source.
+    private fun invalidateVisibleLogos(){
+        if(!playerFullscreen&&::screen.isInitialized){
+            val displayed=grid
+            if(displayed!=null)displayed.refreshVisibleGuideMetadata()
+            else if(::shelves.isInitialized)refreshVisibleShelfLogos(shelves)
+        }
+    }
+    private fun syncOfflineTransferPolicy(refreshVisible:Boolean=true):Boolean{
+        val unlocked=TvLogoLoader.setNetworkAllowed(GuideUiPolicy.logosAllowed(restoreCommitInProgress))
+        if(unlocked&&refreshVisible)invalidateVisibleLogos()
+        return unlocked
+    }
+    private fun allowQuickGuide(key:String)=isBuiltInMode(key)&&guideChoice(settingsValue())==0&&!restoreCommitInProgress
 
     private fun cachedProgramme(c:TvChannel,deliver:(TvProgramme?)->Unit){
         val key=loadedMode
         if(key.isBlank()||guideLookup.isShutdown){deliver(null);return}
-        fun report(p:TvProgramme?){
-            if(!isDestroyed)main.post{if(!isDestroyed&&key==loadedMode)deliver(p)}
+        fun report(p:TvProgramme?,previewVersion:Long?=null){
+            if(!isDestroyed)main.post{if(!isDestroyed&&key==loadedMode&&
+                (previewVersion==null||(guideProgrammePreviewEnabled()&&previewVersion==GuideJobs.programmePreviewRevision(key))))deliver(p)}
         }
         guideLookup.execute{
             val now=System.currentTimeMillis()
-            val found=GuideJobs.readFor(applicationContext,key,c).firstOrNull{it.startMs<=now&&it.stopMs>now}
+            val committed=GuideJobs.readFor(applicationContext,key,c).firstOrNull{it.startMs<=now&&it.stopMs>now}
+            val previewVersion=if(guideProgrammePreviewEnabled())GuideJobs.programmePreviewRevision(key)else null
+            val found=committed?:previewVersion?.let{GuideJobs.previewProgrammes(key,c).firstOrNull{it.startMs<=now&&it.stopMs>now}}
             if(found!=null||!allowQuickGuide(key)){
-                report(found)
+                report(found,if(committed==null&&found!=null)previewVersion else null)
             }else{
                 try{
                     quickGuideWorker.execute{
@@ -4682,6 +5727,76 @@ class MainActivity : Activity() {
 
     private fun programmeActionLabel(hit:ProgrammeSearchHit)=hit.action.label
 
+    /** Fallback only: a local time selector, not generated schedule. */
+    private fun showTimeArchive(c:TvChannel,dock:RemoteDock,onBack:(()->Unit)?,returnArrow:Int,restoredDate:DockCursor?=null):Boolean {
+        val zone=java.util.TimeZone.getDefault()
+        val initialNow=System.currentTimeMillis()
+        val dates=TimeArchivePolicy.days(c,initialNow,zone)
+        if(dates.isEmpty())return false
+        val title="Архив по времени (нет телепрограммы)"
+        fun heading(v:TextView){v.maxLines=2;v.textSize=15f}
+        fun backFromDates(){remoteDialog?.dismiss();onBack?.invoke()}
+        fun showHours(day:TimeArchivePolicy.Day,dayCursor:DockCursor){
+            val blocks=TimeArchivePolicy.blocks(c,day,System.currentTimeMillis(),zone).asReversed()
+            if(blocks.isEmpty()){
+                toast("Архив на эту дату уже недоступен",NoticeTone.WARNING)
+                return
+            }
+            val options=dockList().apply{
+                adapter=object:BaseAdapter(){
+                    override fun getCount()=blocks.size
+                    override fun getItem(i:Int)=blocks[i]
+                    override fun getItemId(i:Int)=blocks[i].startMs
+                    override fun getView(i:Int,reuse:View?,parent:ViewGroup):View=
+                        dockRow(reuse,TimeArchivePolicy.blockLabel(blocks[i],zone)).apply{
+                            setTextColor(Color.rgb(255,182,96))
+                            compoundDrawablePadding=px(6)
+                            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.archive_film,0,0,0)
+                        }
+                }
+            }
+            fun dateBack(){showTimeArchive(c,dock,onBack,returnArrow,dayCursor)}
+            fun choose(i:Int){
+                val block=blocks.getOrNull(i)?:return
+                val fresh=TimeArchivePolicy.refreshBlock(c,block,System.currentTimeMillis())
+                if(fresh==null){toast("Этот отрезок уже недоступен",NoticeTone.WARNING);dateBack();return}
+                val p=TimeArchivePolicy.programme(c,fresh,zone)
+                remoteDialog?.dismiss()
+                open(c,p,allowInProgressArchive=true,timeArchive=true)
+            }
+            options.setOnItemClickListener{_,_,i,_->choose(i)}
+            val content=vbox().apply{
+                addView(text(c.name+" · "+TimeArchivePolicy.dateLabel(day.startMs,zone),14f).apply{setPadding(px(4),0,px(4),px(4))})
+                addView(options,LinearLayout.LayoutParams(-1,0,1f))
+            }
+            val dialog=remoteModal(title,content,dockListHeight(blocks.size+1,dock),dock,onBack={dateBack()},
+                onHeading=::heading,
+                swipeAction={dir,_,_->if(dir<0){dateBack();true}else false},
+                keyAction={code->when(code){returnArrow->{dateBack();true};else->false}})
+            if(dialog.isShowing)options.restore(DockCursor(0))
+        }
+        val options=dockList().apply{
+            adapter=object:BaseAdapter(){
+                override fun getCount()=dates.size
+                override fun getItem(i:Int)=dates[i]
+                override fun getItemId(i:Int)=dates[i].startMs
+                override fun getView(i:Int,reuse:View?,parent:ViewGroup):View=
+                    dockRow(reuse,TimeArchivePolicy.dateLabel(dates[i].startMs,zone))
+            }
+        }
+        fun choose(i:Int){dates.getOrNull(i)?.let{showHours(it,options.cursor())}}
+        options.setOnItemClickListener{_,_,i,_->choose(i)}
+        val content=vbox().apply{
+            addView(text(c.name+" · даты по сроку архива в плейлисте",14f).apply{setPadding(px(4),0,px(4),px(4))})
+            addView(options,LinearLayout.LayoutParams(-1,0,1f))
+        }
+        val dialog=remoteModal(title,content,dockListHeight(dates.size+1,dock),dock,onBack=onBack,onHeading=::heading,
+            swipeAction={dir,_,_->if(dir<0){backFromDates();true}else false},
+            keyAction={code->when(code){returnArrow->{backFromDates();true};else->false}})
+        if(dialog.isShowing)options.restore(restoredDate?:DockCursor(0))
+        return true
+    }
+
     private fun showGuide(channel:TvChannel?=playing,dock:RemoteDock=RemoteDock.END,onBack:(()->Unit)?=null,
         returnArrow:Int=exitArrow(dock)){
         val c=channel?:run{toast("Сначала выбери канал");return}
@@ -4705,6 +5820,7 @@ class MainActivity : Activity() {
                 val first=(cursor-220).coerceAtLeast(0)
                 val rows=window.subList(first,(first+300).coerceAtMost(window.size))
                 if(rows.isEmpty()){
+                    if(showTimeArchive(c,dock,onBack,returnArrow))return@post
                     remoteModal(title,text("Нет расписания для канала. Эфир по-прежнему доступен.",15f).apply{
                         setPadding(px(6),px(6),px(6),px(10))
                     },dock=dock,onBack=onBack,keyAction=goBack)
@@ -4847,6 +5963,9 @@ class MainActivity : Activity() {
         when {
             remoteDialog?.isShowing==true -> {lastExitBackAt=0;remoteDialog?.dismiss()}
             playerFullscreen && nowNextOverlay!=null -> {lastExitBackAt=0;dismissNowNext(true)}
+            playerFullscreen && customControlsVisible() && playbackPanel?.timelineFocused()==true -> {
+                lastExitBackAt=0;playbackPanel?.focusPrimary();renewControlsDeadline()
+            }
             playerFullscreen && customControlsVisible() -> {lastExitBackAt=0;hideCustomControls()}
             playerFullscreen && (archive||channelRemote()) && controllerVisible -> {lastExitBackAt=0;video.hideController()}
             playerFullscreen -> setFullscreen(false)

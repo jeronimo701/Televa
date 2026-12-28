@@ -177,4 +177,22 @@ class GuideProbeTest {
             Fixture(body="<?xml version='1.0'?><tv>".toByteArray())
         }.state)
     }
+    @Test fun ownGitHubRedirectTraversesExactReleaseAndHttpsAssetWithoutCredentials(){
+        val own=TelevaEpgPlan.url(20)!!
+        val release="https://github.com/jeronimo701/Televa-EPG/releases/download/current/day-rect-lite.xml.gz"
+        val asset="https://release-assets.githubusercontent.com/github-production-release-asset/123/uuid?sig=fixture"
+        val visited=mutableListOf<String>()
+        val replies=mutableListOf<Fixture>()
+        val result=GuideProbe.check(own){ uri->
+            visited+=uri.toString()
+            val fixture=when(visited.size){1->Fixture(status=302,location=release);2->Fixture(status=302,location=asset);else->Fixture(body=byteArrayOf(0x1f,0x8b.toByte()))}
+            replies+=fixture;fixture
+        }
+        assertEquals(GuideProbe.State.BYTES,result.state)
+        assertEquals(listOf(own,release,asset),visited)
+        assertTrue(replies.all{it.disconnected})
+        assertTrue(replies.all{it.getRequestProperty("Authorization")==null&&it.getRequestProperty("Cookie")==null})
+        val blocked=GuideProbe.check(own){Fixture(status=302,location=asset.replace("https:","http:"))}
+        assertEquals(GuideProbe.State.REDIRECT_BLOCKED,blocked.state)
+    }
 }

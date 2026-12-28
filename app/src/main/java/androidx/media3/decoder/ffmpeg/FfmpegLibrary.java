@@ -115,9 +115,12 @@ public final class FfmpegLibrary {
    */
   @Nullable
   /* package */ static String getCodecName(String mimeType) {
-    // Televa modification: make the optional library an MP2-only fallback. AAC,
-    // MP3 and all platform-supported formats remain on the platform renderer.
-    return MimeTypes.AUDIO_MPEG_L2.equals(mimeType) ? "mp2" : null;
+    // Televa optional fallback: MP2 and Dolby AC-3 family only.
+    // Android platform renderers remain first (including native AC-3/passthrough).
+    if (MimeTypes.AUDIO_MPEG_L2.equals(mimeType)) return "mp2";
+    if (MimeTypes.AUDIO_AC3.equals(mimeType)) return "ac3";
+    if (MimeTypes.AUDIO_E_AC3.equals(mimeType)) return "eac3";
+    return null;
   }
   private static native String ffmpegGetVersion();
 

@@ -2,7 +2,7 @@ package ru.jeronimo701.evatv
 
 internal object GuideTransferRules {
     private val exactEpgOne=listOf("epg.xml","epg2.xml","epg.xml.gz","epg2.xml.gz","ru.xml.gz","ru2.xml.gz")
-        .map { "https://cdn.epg.one/$it" }.toSet()
+        .flatMap { listOf("https://epg.one/$it","https://cdn.epg.one/$it") }.toSet()
     private val whole=Regex("""bytes 0-([0-9]{1,12})/([0-9]{1,12})""",RegexOption.IGNORE_CASE)
 
     fun isEpgOne(raw:String)=raw in exactEpgOne

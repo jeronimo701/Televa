@@ -7,6 +7,9 @@ class GuideTransferRulesTest {
     @Test fun onlyTheKnownPublicFilesUseRangeRetry() {
         assertTrue(GuideTransferRules.isEpgOne("https://cdn.epg.one/epg2.xml.gz"))
         assertTrue(GuideTransferRules.isEpgOne("https://cdn.epg.one/epg.xml"))
+        assertTrue(GuideTransferRules.isEpgOne("https://epg.one/epg2.xml.gz"))
+        assertTrue(GuideTransferRules.isEpgOne("https://epg.one/ru.xml.gz"))
+        assertFalse(GuideTransferRules.isEpgOne("https://epg.one/epg.xml?key=private"))
         assertFalse(GuideTransferRules.isEpgOne("https://cdn.epg.one/epg.xml?key=private"))
         assertFalse(GuideTransferRules.isEpgOne("https://example.org/epg.xml"))
     }

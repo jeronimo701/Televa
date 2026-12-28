@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Builds only FFmpeg's LGPL MP2 decoder + the AndroidX 1.5.1 JNI wrapper.
+# Builds only FFmpeg's LGPL MP2, AC-3 and E-AC-3 decoders + the AndroidX 1.5.1 JNI wrapper.
 set -euo pipefail
 
 src="${1:?Usage: ./build-mp2.sh /path/to/ffmpeg-6.1.7 /path/to/android-ndk [abi [jobs]]}"
@@ -37,7 +37,7 @@ cd "$build"
   --enable-shared --disable-static --disable-everything --disable-autodetect \
   --disable-programs --disable-doc --disable-debug --disable-avformat --disable-avdevice \
   --disable-swscale --disable-postproc --disable-avfilter --disable-network --disable-symver --disable-asm \
-  --enable-avutil --enable-avcodec --enable-swresample --enable-decoder=mp2 \
+  --enable-avutil --enable-avcodec --enable-swresample --enable-decoder=mp2,ac3,eac3 \
   --extra-ldflags="-Wl,-z,max-page-size=16384"
 make -j"$jobs"
 mkdir -p apk
@@ -58,10 +58,12 @@ for f in apk/*.so; do
 done
 "$readelf" -d apk/libffmpegJNI.so
 grep -q '^#define CONFIG_MP2_DECODER 1$' config_components.h
-test "$(grep -cE '^#define CONFIG_.*_DECODER 1$' config_components.h)" = 1
+grep -q '^#define CONFIG_AC3_DECODER 1$' config_components.h
+grep -q '^#define CONFIG_EAC3_DECODER 1$' config_components.h
+test "$(grep -cE '^#define CONFIG_.*_DECODER 1$' config_components.h)" = 3
 grep -q '^#define CONFIG_GPL 0$' config.h
 grep -q '^#define CONFIG_NONFREE 0$' config.h
 out="$root/../app/src/main/jniLibs/$abi"
 mkdir -p "$out"
 cp apk/*.so "$out/"
-echo "MP2 $abi built, 16 KiB ELF alignment verified; staged in $out"
+echo "MP2/AC3/EAC3 $abi built, 16 KiB ELF alignment verified; staged in $out"

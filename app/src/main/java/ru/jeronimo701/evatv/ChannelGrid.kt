@@ -48,6 +48,7 @@ class ChannelGrid(
     private val openSettings: () -> Unit = {},
     private val openSearch: () -> Unit = {},
     private val openWatchLater: () -> Unit = {},
+    private val focusRetainedPlayback: () -> Boolean = { false },
     private val numberFor: (TvChannel, List<TvChannel>) -> Int? = { _, _ -> null },
     initialDensity: Int = 0,
     private val headerInset:Int = 0,
@@ -487,6 +488,7 @@ class ChannelGrid(
         if (overlay.visibility != View.VISIBLE) return false
         focusFrame.clear()
         overlay.visibility = View.GONE
+        resumeDrawerKey=null
         body.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         body.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
         if (!isInTouchMode) focusCard(restorePosition)
@@ -621,6 +623,20 @@ class ChannelGrid(
     }
 
     private var drawerKey=0
+    private var resumeDrawerKey:String?=null
+
+    /** Return external preview focus to the still-open category drawer, without switching category. */
+    fun focusOpenDrawer():Boolean {
+        if(overlay.visibility!=View.VISIBLE)return false
+        val key=resumeDrawerKey?:selection
+        val pos=categories.indexOfFirst{it.key==key}.takeIf{it>=0}
+            ?:categories.indexOfFirst{it.key==selection}.coerceAtLeast(0)
+        drawerList.requestFocusFromTouch()
+        drawerList.requestFocus()
+        drawerList.setSelection(pos)
+        resumeDrawerKey=null
+        return true
+    }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
@@ -672,7 +688,10 @@ class ChannelGrid(
         if (intercepted) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 if (drawerOpen) {
-                    if (event.keyCode != KeyEvent.KEYCODE_DPAD_LEFT) closeMenu()
+                    if(event.keyCode==KeyEvent.KEYCODE_DPAD_LEFT){
+                        resumeDrawerKey=categories.getOrNull(drawerList.selectedItemPosition)?.key?:selection
+                        if(!focusRetainedPlayback())resumeDrawerKey=null
+                    }else closeMenu()
                 } else openMenu()
             }
             return true

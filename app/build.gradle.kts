@@ -3,6 +3,9 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 val televaUpdateQa = providers.gradleProperty("televaUpdateQa").orNull
+val televaTest = providers.gradleProperty("televaTest").orNull == "true"
+val televaPreview = providers.gradleProperty("televaPreview").orNull == "true"
+require(!televaPreview || (!televaTest && televaUpdateQa == null)) { "Preview is a separate release configuration" }
 val televaPublic = providers.gradleProperty("televaPublic").orNull == "true"
 val televaPublicAssets = layout.buildDirectory.dir("televa-public-assets")
 val prepareTelevaPublicAssets = tasks.register<Sync>("prepareTelevaPublicAssets") {
@@ -12,22 +15,41 @@ val prepareTelevaPublicAssets = tasks.register<Sync>("prepareTelevaPublicAssets"
 }
 
 android {
-    if (televaPublic) {
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = true
+            isShrinkResources = false
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-televa.pro")
+        }
+        getByName("debug") {
+            if(televaPreview) isDebuggable = false
+            if(televaTest || televaPreview) {
+                isMinifyEnabled = true
+                isShrinkResources = false
+                proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-televa.pro")
+            }
+        }
+    }
+    if (televaPublic || televaPreview) {
         sourceSets.getByName("main").assets.setSrcDirs(listOf(televaPublicAssets))
         buildTypes.getByName("release") {
-            // Preserve upgrade compatibility with existing test installs.
-            signingConfig = signingConfigs.getByName("debug")
+            // Release artifacts must be signed separately with the verified original certificate.
+            signingConfig = null
             isDebuggable = false
         }
     }
+    if (televaPreview) sourceSets.getByName("main").manifest.srcFile("src/preview/AndroidManifest.xml")
     namespace = "ru.jeronimo701.evatv"
     compileSdk = 35
     defaultConfig {
-        applicationId = "ru.jeronimo701.evatv"
+        applicationId = if (televaPreview) "ru.jeronimo701.evatv.preview" else if (televaTest) "ru.jeronimo701.evatv.test15.test" else "ru.jeronimo701.evatv"
+        manifestPlaceholders["televaLabel"] = if (televaPreview) "Телева" else if (televaTest) "Телева TEST 29" else "Телева"
+        manifestPlaceholders["televaMyLabel"] = if (televaPreview) "Телева" else if (televaTest) "Телева TEST 29" else "Моё ТВ"
+        manifestPlaceholders["televaOwnLabel"] = if (televaPreview) "Телева" else if (televaTest) "Телева TEST 29" else "Своё ТВ"
         minSdk = 24
         targetSdk = 34
-        versionCode = when (televaUpdateQa) { "true" -> 23; "same" -> 24; else -> 37 }
-        versionName = when (televaUpdateQa) { "true" -> "0.1.22"; "same" -> "0.1.23"; else -> "0.2.0" }
+        versionCode = if (televaPreview) 67 else when (televaUpdateQa) { "true" -> 23; "same" -> 24; else -> if (televaTest) 66 else 68 }
+        versionName = if (televaPreview) "0.2.1-preview29" else when (televaUpdateQa) { "true" -> "0.1.22"; "same" -> "0.1.23"; else -> if (televaTest) "0.2.0-test29" else "0.2.1" }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -35,7 +57,7 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
 }
-if (televaPublic) tasks.named("preBuild") { dependsOn(prepareTelevaPublicAssets) }
+if (televaPublic || televaPreview) tasks.named("preBuild") { dependsOn(prepareTelevaPublicAssets) }
 
 dependencies {
     val media3Version = "1.5.1"

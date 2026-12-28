@@ -11,9 +11,9 @@ class PlaylistRemovalTest {
 
     @Test fun activeRemovalReturnsToStandardWithoutResettingPreferences() {
         val updated=initial.withSource(ordinary.id).withoutPlaylist(ordinary.id)!!
-        assertEquals("default",updated.sourceId())
+        assertEquals("fork",updated.sourceId())
         assertFalse(updated.custom)
-        assertFalse(updated.fork)
+        assertTrue(updated.fork)
         assertEquals("",updated.playlistUrl)
         assertEquals(listOf(imported),updated.namedPlaylists)
         assertEquals(initial.epgUrl,updated.epgUrl)

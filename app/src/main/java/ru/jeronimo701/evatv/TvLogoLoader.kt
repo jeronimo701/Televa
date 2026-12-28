@@ -17,6 +17,13 @@ import java.util.concurrent.TimeUnit
 /** Exact playlist/guide URLs only; allows only trusted image redirects and never logs URLs. */
 internal object TvLogoLoader {
     private const val maxBytes = 512 * 1024
+    @Volatile private var networkAllowed=true
+    /** Return true only on the offline→online transition, to re-request visible placeholders. */
+    fun setNetworkAllowed(allowed:Boolean):Boolean{
+        val unlocked=!networkAllowed&&allowed
+        networkAllowed=allowed
+        return unlocked
+    }
     private val handler = Handler(Looper.getMainLooper())
     private val cache = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
@@ -38,6 +45,7 @@ internal object TvLogoLoader {
                 handler.post { accept(image) }
                 return
             }
+            if(!networkAllowed){handler.post{accept(null)};return}
             if ((failed.get(exact) ?: 0L) > SystemClock.elapsedRealtime()) {
                 handler.post { accept(null) }
                 return
@@ -51,8 +59,9 @@ internal object TvLogoLoader {
         }
         try {
             queue.execute {
-                val bitmap = runCatching { fetch(exact) }.getOrNull()
-                finish(exact, bitmap, retryLater = true)
+                val allowed=networkAllowed
+                val bitmap = if(allowed)runCatching { fetch(exact) }.getOrNull() else null
+                finish(exact, bitmap, retryLater = allowed)
             }
         } catch (_: RejectedExecutionException) {
             finish(exact, null, retryLater = false)
@@ -69,6 +78,7 @@ internal object TvLogoLoader {
     }
 
     private fun fetch(exact: String, depth: Int = 0): Bitmap? {
+        if(!networkAllowed)return null
         val uri = URI(exact)
         if (!uri.scheme.equals("https", true) && !uri.scheme.equals("http", true)) return null
         if (uri.host == null || uri.userInfo != null || uri.fragment != null) return null

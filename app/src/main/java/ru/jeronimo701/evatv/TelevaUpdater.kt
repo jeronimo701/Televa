@@ -38,6 +38,9 @@ internal class TelevaUpdater(
     fun close(){resumed=false;worker.shutdownNow()}
 
     fun check(){
+        if(!TelevaUpdateRules.isStableInstall(owner.packageName)){
+            notice("Тестовая сборка: обновление через GitHub отключено");return
+        }
         if(busy){notice("Проверка или загрузка уже выполняется");return}
         busy=true
         notice("Проверяю обновления на GitHub")

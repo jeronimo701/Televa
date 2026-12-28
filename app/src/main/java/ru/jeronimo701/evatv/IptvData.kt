@@ -229,6 +229,7 @@ object IptvData {
         fromMs: Long = Long.MIN_VALUE,
         toMs: Long = Long.MAX_VALUE,
         channelNames: Set<String> = emptySet(),
+        onChannels: ((List<GuideLogoChannel>) -> Unit)? = null,
         onProgramme: ((TvProgramme) -> Unit)? = null,
     ): List<TvProgramme> = input.use { original ->
         require(fromMs < toMs) { "Invalid TV guide time window" }
@@ -247,7 +248,7 @@ object IptvData {
             "http://xml.org/sax/features/external-parameter-entities",
             "http://apache.org/xml/features/nonvalidating/load-external-dtd",
         )) runCatching { reader.setFeature(feature, false) }
-        val handler = GuideHandler(channelIds, fromMs, toMs, channelNames, onProgramme)
+        val handler = GuideHandler(channelIds, fromMs, toMs, channelNames, onChannels, onProgramme)
         val dtdDisabled = runCatching {
             reader.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
             reader.getFeature("http://apache.org/xml/features/disallow-doctype-decl")
@@ -262,6 +263,7 @@ object IptvData {
         withoutOrdinaryDoctype(Limited(decoded, MAX_GUIDE_BYTES)).use { safe ->
             reader.parse(InputSource(safe))
         }
+        handler.completeChannels()
         handler.finish()
     }
 
@@ -270,6 +272,7 @@ object IptvData {
         private val fromMs: Long,
         private val toMs: Long,
         channelNames: Set<String>,
+        private val onChannels: ((List<GuideLogoChannel>) -> Unit)?,
         private val onProgramme: ((TvProgramme) -> Unit)?,
     ) : DefaultHandler2() {
         private var retainedChars = 0
@@ -294,6 +297,20 @@ object IptvData {
         private val listing = ArrayList<TvProgramme>()
         private val names = HashMap<String, MutableList<String>>()
         private val logos = HashMap<String, String>()
+        private var dirtyChannels=false
+        // XMLTV normally lists channel elements before programme elements.
+        // Publish only complete validated metadata, once per section, not every channel.
+        fun completeChannels(){publishChannels()}
+        private fun publishChannels(){
+            if(!dirtyChannels||onChannels==null)return
+            dirtyChannels=false
+            val all=(names.keys+logos.keys).distinct()
+            // Bound the preview independently of the persistent guide parser.
+            if(all.size>12_000)return
+            val items=all.map{id->GuideLogoChannel(id,names[id]?.toList().orEmpty(),logos[id])}
+            if(items.sumOf{it.id.length+(it.logo?.length?:0)+it.names.sumOf(String::length)}<=2_000_000)
+                onChannels.invoke(items)
+        }
         private val dateParser = SimpleDateFormat("yyyyMMddHHmmssZ", Locale.ROOT).apply {
             isLenient = false
             timeZone = utc
@@ -354,6 +371,7 @@ object IptvData {
                         entryAliases.clear()
                     }
                     "programme" -> {
+                        publishChannels()
                         programmeChannel = matchedId(attributes.getValue("channel"))
                         if (programmeChannel != null) {
                             val begins = date(attributes.getValue("start"))
@@ -435,6 +453,7 @@ object IptvData {
                     retainChars(id.length + icon.length)
                     logos[id] = icon
                 }
+                if(id!=null&&entryMatches&&(id in names||id in logos))dirtyChannels=true
                 entryChannel = null
                 entryLogo = null
                 entryAliases.clear()
@@ -707,6 +726,21 @@ object IptvData {
             val sample=TvProgramme(id,now-3_600_000L,now-1_800_000L,"",catchupId="example")
             archiveUrl(c,sample,now,index)!=null
         }
+    }
+
+    /** Hour blocks are safe only for explicitly retained, time-addressable streams.
+     * Do not invent programme ID values or unknown archive depth. */
+    fun timeArchiveRetentionDays(c:TvChannel,index:Int):Int?{
+        if(c.urls.getOrNull(index)?.let(::httpUrl)==null)return null
+        val stream=c.streamMetadata[c.urls[index]]
+        val days=(if(stream!=null)stream.catchupDays else c.catchupDays)?.takeIf{it in 1..365}?:return null
+        val mode=(if(stream!=null)stream.catchupMode else c.catchupMode)?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if(mode !in setOf("","default","append","shift","siptv"))return null
+        val template=(if(stream!=null)stream.catchupSource else c.catchupSource)
+            ?:if(mode in setOf("shift","siptv"))"?utc={utc}&lutc={lutc}" else return null
+        val tokens=placeholder.findAll(template).map{it.groupValues[1].substringBefore(':')}.toSet()
+        if("catchup-id" in tokens||tokens.none{it in setOf("utc","start","offset","Y","m","d","H","M","S")})return null
+        return days
     }
 
     fun archiveSources(c: TvChannel, p: TvProgramme, now: Long, allowInProgress: Boolean = false): List<Pair<String, Int>> =

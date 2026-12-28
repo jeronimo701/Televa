@@ -7,16 +7,17 @@ class GuideProbePlanTest {
     @Test fun checksManualChoicesBothMirrorsAndExactUniquePrivateUrls(){
         val entered="https://example.invalid/xml?key=a"
         val other="https://example.invalid/xml?key=b"
-        val probes=GuideProbePlan.targets(true,entered,listOf(GuideJobs.LOGANET,entered,other),
+        val probes=GuideProbePlan.targets(entered,listOf(GuideJobs.LOGANET,entered,other),
             listOf(listOf(other,"https://example.invalid/other"),listOf(GuideJobs.FALLBACK)))
-        assertEquals(10,probes.size)
+        assertEquals(17,probes.size)
         assertEquals(1,probes.count{it.address==GuideJobs.LOGANET})
         assertEquals(1,probes.count{it.address==GuideJobs.FALLBACK})
         assertEquals(1,probes.count{it.address==entered})
         assertEquals(1,probes.count{it.address==other})
-        assertTrue(probes.any{it.address=="https://cdn.epg.one/ru.xml.gz"})
-        assertTrue(probes.any{it.address=="https://cdn.epg.one/epg.xml"})
-        assertTrue(probes.any{it.address=="https://cdn.epg.one/epg.xml.gz"})
+        assertTrue(probes.any{it.address=="https://epg.one/ru.xml.gz"})
+        assertTrue(probes.any{it.address=="https://epg.one/epg.xml"})
+        assertTrue(probes.any{it.address=="https://epg.one/epg.xml.gz"})
+        for(path in listOf("epg2.xml.gz","ru2.xml.gz","epg2.xml")) assertTrue(probes.any{it.address=="https://epg.one/$path"})
         assertFalse(probes.any{it.toString().contains("example.invalid")||it.toString().contains("key=")})
     }
 

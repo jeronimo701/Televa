@@ -33,7 +33,7 @@ data class LocalTvSettings(
     val extraGuideUrls: List<String> = emptyList(),
 ) {
     fun sourceId():String=when{
-        custom->selectedPlaylistId?:"default"
+        custom->selectedPlaylistId?:BuiltInPlaylists.MAIN
         fork->"fork"
         else->"default"
     }
@@ -42,7 +42,7 @@ data class LocalTvSettings(
         if(id=="default"||id=="fork"||namedPlaylists.none{it.id==id})return null
         val selected=sourceId()
         return copy(namedPlaylists=namedPlaylists.filterNot{it.id==id})
-            .withSource(if(selected==id)"default" else selected)
+            .withSource(if(selected==id)BuiltInPlaylists.MAIN else selected)
     }
 
     fun withSource(id:String):LocalTvSettings{
@@ -79,7 +79,11 @@ class LanPanel(
     ) {
         var client: Socket? = null
         val failures = ArrayDeque<Long>()
-        val posts = ArrayDeque<Long>()
+        // One browser session at a time, scoped to this temporary listener.
+        val cookieName = "televa_" + nonce.take(16)
+        var token: String? = null
+        var authCsrf: String? = null
+        var notice: String? = null
     }
 
     private class Rejected(val status: String, val messageText: String) : IOException()
@@ -108,8 +112,7 @@ class LanPanel(
             throw e
         }
         val pin = String.format(Locale.ROOT, "%06d", rng.nextInt(1_000_000))
-        val nonce = ByteArray(24).also { rng.nextBytes(it) }
-            .joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 0xff) }
+        val nonce = randomSecret()
         val authority = host + ":" + server.localPort
         val listener = Listener(server, prefix, address, pin, nonce, authority, now() + SESSION_NS)
         running = listener
@@ -181,7 +184,13 @@ class LanPanel(
                 throw Rejected("404 Not Found", "Страница не найдена.")
             }
             when (request.method) {
-                "GET" -> reply(socket, "200 OK", form(read(), l.nonce))
+                "GET" -> {
+                    if (authenticated(l, request)) {
+                        val notice = l.notice
+                        l.notice = null
+                        reply(socket, "200 OK", form(read(), requireNotNull(l.authCsrf), notice))
+                    } else reply(socket, "200 OK", loginForm(l.nonce))
+                }
                 "POST" -> post(l, socket, request)
                 else -> throw Rejected("405 Method Not Allowed", "Способ запроса не поддерживается.")
             }
@@ -202,20 +211,53 @@ class LanPanel(
         }
         val at = now()
         if (at >= l.expiry) throw Rejected("410 Gone", "Сеанс истёк. Откройте настройки на ТВ снова.")
-        prune(l.posts, at)
-        prune(l.failures, at)
-        if (l.posts.size >= 12 || l.failures.size >= 5) {
-            throw Rejected("429 Too Many Requests", "Слишком много попыток. Подождите минуту.")
-        }
-        l.posts.addLast(at)
         val fields = parseForm(request.body)
-        if (!secretMatches(fields["csrf"], l.nonce) || !secretMatches(fields["pin"], l.pin)) {
-            l.failures.addLast(at)
-            throw Rejected("403 Forbidden", "Неверный PIN или устаревшая форма.")
+        val action = fields["action"]
+        if (action == "login") {
+            if (fields.keys != LOGIN_FIELDS)
+                throw Rejected("400 Bad Request", "Некорректная форма входа.")
+            prune(l.failures, at)
+            if (l.failures.size >= 5)
+                throw Rejected("429 Too Many Requests", "Слишком много попыток входа. Подождите минуту.")
+            if (!secretMatches(fields["csrf"], l.nonce) || !secretMatches(fields["pin"], l.pin)) {
+                l.failures.addLast(at)
+                throw Rejected("403 Forbidden", "Неверный PIN или устаревшая форма.")
+            }
+            synchronized(this) {
+                if (running !== l || now() >= l.expiry)
+                    throw Rejected("410 Gone", "Сеанс истёк. Откройте настройки на ТВ снова.")
+                l.token = randomSecret()
+                l.authCsrf = randomSecret()
+                l.notice = null
+                l.failures.clear()
+            }
+            // Plain HTTP on explicitly selected private LAN: Secure is not usable here.
+            // Per-listener cookie name, no Domain, no persistent browser credentials.
+            redirect(socket, "/", "${l.cookieName}=${l.token}; Path=/; HttpOnly; SameSite=Strict")
+            return
+        }
+        if (!authenticated(l, request) || !secretMatches(fields["csrf"], l.authCsrf.orEmpty()))
+            throw Rejected("403 Forbidden", "Сеанс входа завершён или форма устарела. Войдите снова.")
+        val allowed = when(action) {
+            "logout" -> LOGOUT_FIELDS
+            "remove" -> REMOVE_FIELDS
+            "playlists" -> PLAYLIST_FIELDS
+            "guide" -> GUIDE_FIELDS
+            "view" -> VIEW_FIELDS
+            else -> throw Rejected("400 Bad Request", "Неизвестное действие.")
+        }
+        if(fields.keys.any{it !in allowed})
+            throw Rejected("400 Bad Request", "Лишние поля формы.")
+        if (action == "logout") {
+            l.token = null
+            l.authCsrf = null
+            l.notice = null
+            redirect(socket, "/", "${l.cookieName}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+            return
         }
         val remove=fields["removePlaylist"]
-        if(!remove.isNullOrBlank()){
-            if(fields["confirmRemoval"]!="1"||fields.keys.any{it !in REMOVE_FIELDS})
+        if(action=="remove"){
+            if(remove.isNullOrBlank()||fields["confirmRemoval"]!="1")
                 throw Rejected("400 Bad Request", "Подтвердите удаление отдельной формой.")
             synchronized(this){
                 if(running!==l||now()>=l.expiry)
@@ -224,10 +266,10 @@ class LanPanel(
                     ?:throw Rejected("400 Bad Request", "Этот плейлист нельзя удалить.")
                 save(updated)
             }
-            reply(socket,"200 OK",page("<p>Плейлист удалён.</p><p><a href=\"/\">Настройки</a></p>"))
+            l.notice = "Плейлист удалён."
+            redirect(socket, "/#playlists")
             return
         }
-        val mode=fields["mode"]?:throw Rejected("400 Bad Request", "Выберите режим плейлиста.")
         val layoutGrid = when (fields["layout"]) {
             null -> null
             "shelves" -> false
@@ -254,6 +296,9 @@ class LanPanel(
                 throw Rejected("410 Gone", "Сеанс истёк. Откройте настройки на ТВ снова.")
             }
             val old = read()
+            val mode = if(action=="playlists") fields["mode"]
+                ?: throw Rejected("400 Bad Request", "Выберите режим плейлиста.")
+                else old.sourceId()
             val epg = editUrl(old.epgUrl, fields["epg"], fields["clearEpg"])
             val requested=fields["guideSource"]?.let { raw ->
                 raw.toIntOrNull()?.takeIf { it in GuideSourceOptions.options.indices }
@@ -267,7 +312,7 @@ class LanPanel(
             val guideSource=LanGuideInputs.chooseSource(
                 old.guideSource ?: if(old.epgUrl.isBlank())0 else 4,requested,
                 !fields["epg"].isNullOrBlank(), fields["clearEpg"]=="1",epg.isNotBlank())
-            if(guideSource==4&&epg.isBlank())
+            if(action=="guide"&&guideSource==4&&epg.isBlank())
                 throw Rejected("400 Bad Request", "Для «Свой XMLTV» укажите основную ссылку.")
             val named=old.namedPlaylists.toMutableList()
             if(mode!="default"&&mode!="fork"&&named.none{it.id==mode})
@@ -307,12 +352,45 @@ class LanPanel(
                 layoutGrid = layoutGrid ?: old.layoutGrid,
                 guideDays = guideDays ?: old.guideDays,
                 guideFallback = guideFallback ?: old.guideFallback,
-                guideSource = guideSource,
+                guideSource = if(action=="guide") guideSource else old.guideSource,
                 extraGuideUrls = extraGuideUrls,
             ))
         }
-        reply(socket, "200 OK", page("<section class=\"card result\"><span class=\"eyebrow\">Готово</span><h2>Настройки сохранены</h2><p>Телевизор получил изменения. Если вы выбрали новый источник, загрузка начнётся в приложении.</p><a class=\"button\" href=\"/\">Вернуться к настройкам</a></section>"))
+        l.notice = when(action) {
+            "guide" -> "Настройки телепрограммы сохранены."
+            "view" -> "Оформление сохранено."
+            else -> "Плейлисты сохранены."
+        }
+        redirect(socket, when(action) { "guide" -> "/#guide"; "view" -> "/#view"; else -> "/#playlists" })
     }
+
+    private fun randomSecret(): String = ByteArray(24).also { rng.nextBytes(it) }
+        .joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 0xff) }
+
+    private fun authenticated(l: Listener, request: Request): Boolean {
+        val token = l.token ?: return false
+        if(now() >= l.expiry) return false
+        val values = request.headers["cookie"].orEmpty().split(';')
+            .map{it.trim()}.filter{it.substringBefore('=')==l.cookieName}
+        return values.size==1 && secretMatches(values.single().substringAfter('=', ""), token)
+    }
+
+    private fun loginForm(nonce: String): String = page("""
+        <section class="card">
+          <h2>Подключение к телевизору</h2>
+          <p>Введите код с экрана ТВ один раз. Затем можно сохранять изменения без повторного ввода, пока открыт сеанс.</p>
+          <form method="post" action="/" autocomplete="off">
+            <input type="hidden" name="csrf" value="$nonce">
+            <input type="hidden" name="action" value="login">
+            <label>Шесть цифр с экрана ТВ
+              <input type="password" name="pin" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required placeholder="PIN">
+            </label>
+            <button type="submit">Подключиться</button>
+          </form>
+          <p class="hint">Только доверенная локальная сеть. Доступ до 10 минут или до закрытия окна на ТВ.</p>
+        </section>
+    """.trimIndent())
+
 
     private fun readRequest(input: InputStream, deadline: Long): Request {
         val first = readLine(input, 512, deadline).split(' ')
@@ -418,7 +496,7 @@ class LanPanel(
         return url
     }
 
-    private fun form(settings: LocalTvSettings, nonce: String): String {
+    private fun form(settings: LocalTvSettings, nonce: String, notice: String?): String {
         fun chosen(value: Boolean) = if (value) " selected" else ""
         fun placeholder(value: Any?) = if (value == null) {
             """<option value="" selected disabled>Не менять</option>"""
@@ -435,29 +513,33 @@ class LanPanel(
         val hasEpg = if (settings.epgUrl.isEmpty()) "Нет сохранённой ссылки" else "Основная ссылка сохранена"
         val currentGuide = settings.guideSource ?: if(settings.epgUrl.isBlank())0 else 4
         val currentSource = when(active){
-            "default" -> "Стандартный список"
-            "fork" -> "Резервный список"
+            "fork" -> BuiltInPlaylists.MAIN_LABEL
+            "default" -> BuiltInPlaylists.RESERVE_LABEL
             else -> escaped(settings.namedPlaylists.firstOrNull{ it.id==active }?.name ?: "Свой плейлист")
         }
-        val guideChoices=GuideSourceOptions.labels.mapIndexed { i,label ->
-            "<option value=\""+i+"\""+chosen(i==currentGuide)+">"+escaped(label)+"</option>"
+        val guideChoices=GuideSourceOptions.modeLabels.mapIndexed { mode,label ->
+            "<optgroup label=\""+escaped(label)+"\">"+GuideSourceOptions.choices(mode).joinToString(""){ i ->
+                "<option value=\""+i+"\""+chosen(i==currentGuide)+">"+escaped(GuideSourceOptions.labels[i])+"</option>"
+            }+"</optgroup>"
         }.joinToString("")
         val extraCount=settings.extraGuideUrls.size
         return page(
             """
             <div class="summary"><span class="eyebrow">Сейчас выбран</span><strong>$currentSource</strong>
               <small>Это действующий список каналов на телевизоре.</small></div>
+            ${notice?.let{"<p class=\"notice\" role=\"status\">"+escaped(it)+"</p>"}.orEmpty()}
             <nav aria-label="Разделы настроек"><a href="#playlists">Плейлисты</a><a href="#guide">Телепрограмма</a><a href="#view">Оформление</a></nav>
-            <form method="post" action="/" autocomplete="off" class="stack">
-              <input type="hidden" name="csrf" value="$nonce">
-              <section class="card" id="playlists">
+            <div class="stack">
+              <form method="post" action="/" autocomplete="off" class="card" id="playlists">
+                <input type="hidden" name="csrf" value="$nonce">
+                <input type="hidden" name="action" value="playlists">
                 <header class="section"><span class="step">01</span><div><h2>Плейлисты</h2><p>Выберите, откуда «Телева» берёт каналы.</p></div></header>
                 <label>Активный плейлист <select name="mode">
-                  <option value="default"${chosen(active=="default")}>Стандартный список</option>
-                  <option value="fork"${chosen(active=="fork")}>Резервный список</option>
+                  <option value="fork"${chosen(active=="fork")}>${escaped(BuiltInPlaylists.MAIN_LABEL)}</option>
+                  <option value="default"${chosen(active=="default")}>${escaped(BuiltInPlaylists.RESERVE_LABEL)}</option>
                   $namedSources
                 </select></label>
-                <details><summary>Добавить или изменить плейлист</summary>
+                <details open><summary>Добавить или изменить плейлист</summary>
                   <label>Действие <select name="editPlaylist">
                     <option value="">Не изменять</option>
                     <option value="new">Добавить и выбрать новый</option>
@@ -467,8 +549,11 @@ class LanPanel(
                   <label>Ссылка на M3U/M3U8 <input type="url" name="playlist" maxlength="$MAX_URL" placeholder="https://…" spellcheck="false"></label>
                   <p class="hint">Пустые поля не меняют сохранённые значения. У импортированного файла можно изменить только название.</p>
                 </details>
-              </section>
-              <section class="card" id="guide">
+                <button type="submit">Сохранить плейлисты</button>
+              </form>
+              <form method="post" action="/" autocomplete="off" class="card" id="guide">
+                <input type="hidden" name="csrf" value="$nonce">
+                <input type="hidden" name="action" value="guide">
                 <header class="section"><span class="step">02</span><div><h2>Телепрограмма</h2><p>EPG показывает, что идёт на каналах. Список каналов при этом не меняется.</p></div></header>
                 <label>Основной источник <select name="guideSource">$guideChoices</select></label>
                 <div class="paired">
@@ -490,35 +575,39 @@ class LanPanel(
                   <p class="hint">До трёх дополнительных EPG для режима «Свой XMLTV». Вставленный список заменит предыдущий. Пустое поле оставит сохранённые ссылки.</p>
                   <label class="check"><input type="checkbox" name="clearExtraEpg" value="1"> Удалить дополнительные ссылки</label>
                 </details>
-              </section>
-              <section class="card" id="view">
+                <button type="submit">Сохранить телепрограмму</button>
+              </form>
+              <form method="post" action="/" autocomplete="off" class="card" id="view">
+                <input type="hidden" name="csrf" value="$nonce">
+                <input type="hidden" name="action" value="view">
                 <header class="section"><span class="step">03</span><div><h2>Оформление</h2><p>Настройте, как каналы выглядят на телевизоре.</p></div></header>
                 <label>Вид списка каналов <select name="layout">${placeholder(settings.layoutGrid)}
                   <option value="shelves"${chosen(settings.layoutGrid == false)}>Полки</option>
                   <option value="grid"${chosen(settings.layoutGrid == true)}>Витрина</option>
                 </select></label>
-              </section>
-              <section class="card apply" aria-label="Применение настроек">
-                <label>Шесть цифр с экрана ТВ
-                <input type="password" name="pin" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required placeholder="PIN"></label>
-                <button type="submit">Сохранить на телевизоре</button>
-              </section>
-            </form>
+                <button type="submit">Сохранить оформление</button>
+              </form>
+            </div>
             ${if(editable.isNotEmpty())"""
             <details class="card danger"><summary>Удалить свой плейлист</summary>
               <p class="hint">Если удалить активный плейлист, откроется стандартный список. Исходные файлы не удаляются.</p>
               <form method="post" action="/" autocomplete="off">
                 <input type="hidden" name="csrf" value="$nonce">
+                <input type="hidden" name="action" value="remove">
                 <label>Плейлист <select name="removePlaylist" required>
                   <option value="" selected disabled>Выберите плейлист</option>
                   $editable
                 </select></label>
                 <label class="check"><input type="checkbox" name="confirmRemoval" value="1" required> Подтверждаю удаление</label>
-                <label>PIN с экрана ТВ <input type="password" name="pin" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required></label>
                 <button class="remove" type="submit">Удалить плейлист</button>
               </form>
             </details>
             """.trimIndent() else ""}
+            <form method="post" action="/" autocomplete="off" class="logout">
+              <input type="hidden" name="csrf" value="$nonce">
+              <input type="hidden" name="action" value="logout">
+              <button class="secondary" type="submit">Завершить вход</button>
+            </form>
             <footer>Сеанс локальный и действует 10 минут. Открывайте страницу только в своей Wi‑Fi или Ethernet-сети. Сохранённые ссылки здесь не показываются.</footer>
             """.trimIndent()
         )
@@ -547,13 +636,19 @@ class LanPanel(
           .check{display:flex;align-items:flex-start;gap:.5rem;font-weight:500}.check input{flex:none;width:1.12rem;height:1.12rem;margin:.2rem 0 0;accent-color:var(--accent)}
           button,.button{font:inherit;font-weight:800;min-height:2.8rem;border:1px solid transparent;border-radius:.65rem;padding:.66rem .9rem;background:var(--accent);color:var(--ink);cursor:pointer;text-decoration:none;text-align:center;display:inline-block}
           .apply{display:grid;align-items:end;grid-template-columns:1fr 1fr;gap:.65rem;border-color:#857039}.apply label{margin:0}.danger{margin-top:.85rem}.danger summary{color:var(--danger)}.remove{background:#47292f;border-color:#905360;color:#ffe8e8}.result p{margin:.5rem 0 1rem}footer{margin:1rem .35rem .25rem;font-size:.8rem}
+          .notice{position:sticky;top:.25rem;z-index:3;color:#d2edd7;border:1px solid #567f61;border-radius:.7rem;padding:.65rem .85rem;background:#203728}.logout{margin:1rem 0}.secondary{background:var(--raised);color:var(--text);border-color:var(--line)}
           a{color:var(--accent)}:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
           @media(max-width:34rem){.paired,.apply{grid-template-columns:1fr}.apply button{width:100%}}
         </style></head>
         <body><main><header class="hero"><span class="eyebrow">Локальная настройка</span><h1>Телева</h1><p>Настройте телевизор с телефона или компьютера.</p></header>$body</main></body></html>
         """.trimIndent()
 
-    private fun reply(socket: Socket, status: String, html: String) {
+    private fun redirect(socket: Socket, location: String, cookie: String? = null) {
+        reply(socket, "303 See Other", page("<p>Перенаправление… <a href=\"/\">Настройки</a></p>"),
+            listOf("Location: $location") + listOfNotNull(cookie?.let{"Set-Cookie: $it"}))
+    }
+
+    private fun reply(socket: Socket, status: String, html: String, extra: List<String> = emptyList()) {
         val body = html.toByteArray(Charsets.UTF_8)
         val headers = listOf(
             "HTTP/1.1 " + status,
@@ -565,7 +660,7 @@ class LanPanel(
             "X-Content-Type-Options: nosniff",
             "X-Frame-Options: DENY",
             "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
-        ).joinToString("\r\n") + "\r\n\r\n"
+        ).plus(extra).joinToString("\r\n") + "\r\n\r\n"
         socket.getOutputStream().apply {
             write(headers.toByteArray(Charsets.US_ASCII))
             write(body)
@@ -594,7 +689,13 @@ class LanPanel(
         private const val MAX_BODY = 32 * 1024
         private val HEADER_NAME = Regex("[A-Za-z0-9-]+")
         private val CONTENT_LENGTH = Regex("[0-9]{1,6}")
-        private val REMOVE_FIELDS=setOf("csrf","pin","removePlaylist","confirmRemoval")
-        private val FORM_FIELDS = REMOVE_FIELDS + setOf("csrf", "pin", "mode", "playlist", "epg", "editPlaylist", "playlistName", "clearEpg", "layout", "guideDays", "guideFallback", "guideSource", "extraEpg", "clearExtraEpg")
+        private val ACTION_FIELDS=setOf("csrf","action")
+        private val LOGIN_FIELDS=ACTION_FIELDS + "pin"
+        private val LOGOUT_FIELDS=ACTION_FIELDS
+        private val REMOVE_FIELDS=ACTION_FIELDS + setOf("removePlaylist","confirmRemoval")
+        private val PLAYLIST_FIELDS=ACTION_FIELDS + setOf("mode","playlist","editPlaylist","playlistName")
+        private val GUIDE_FIELDS=ACTION_FIELDS + setOf("epg","clearEpg","guideDays","guideFallback","guideSource","extraEpg","clearExtraEpg")
+        private val VIEW_FIELDS=ACTION_FIELDS + "layout"
+        private val FORM_FIELDS=LOGIN_FIELDS+REMOVE_FIELDS+PLAYLIST_FIELDS+GUIDE_FIELDS+VIEW_FIELDS
     }
 }

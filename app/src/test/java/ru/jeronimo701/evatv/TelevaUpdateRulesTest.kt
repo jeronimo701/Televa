@@ -5,6 +5,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TelevaUpdateRulesTest {
+    @Test fun previewAndOldTestPackageCannotUseStableUpdater(){
+        assertTrue(TelevaUpdateRules.isStableInstall("ru.jeronimo701.evatv"))
+        assertFalse(TelevaUpdateRules.isStableInstall("ru.jeronimo701.evatv.preview"))
+        assertFalse(TelevaUpdateRules.isStableInstall("ru.jeronimo701.evatv.debug"))
+        assertFalse(TelevaUpdateRules.isStableInstall("ru.jeronimo701.evatv.test15.test"))
+        assertFalse(TelevaUpdateRules.isStableInstall("ru.jeronimo701.evatv.test12.test"))
+        assertFalse(TelevaUpdateRules.isUpdate("ru.jeronimo701.evatv.preview","ru.jeronimo701.evatv.test15.test",66,67,setOf("same"),setOf("same")))
+    }
+    @Test fun previewConfigKeepsNamespaceAuthoritiesAndNoInstallerPermission(){
+        val manifest=java.io.File("app/src/preview/AndroidManifest.xml").readText()
+        val gradle=java.io.File("app/build.gradle.kts").readText()
+        assertTrue(manifest.contains("android:debuggable=\"false\""))
+        assertTrue(manifest.contains("android:allowBackup=\"false\""))
+        assertFalse(manifest.contains("REQUEST_INSTALL_PACKAGES"))
+        assertTrue(manifest.contains("\${applicationId}.update"))
+        assertTrue(manifest.contains("android.intent.action.VIEW")&&manifest.contains("android.intent.action.SEND"))
+        assertTrue(gradle.contains("ru.jeronimo701.evatv.preview")&&gradle.contains("namespace = \"ru.jeronimo701.evatv\""))
+    }
+
     @Test fun onlyStableNewerVersionsAreOffered() {
         assertTrue(TelevaUpdateRules.newer("v0.1.31","0.1.30"))
         assertTrue(TelevaUpdateRules.newer("0.12.1","0.2.9"))

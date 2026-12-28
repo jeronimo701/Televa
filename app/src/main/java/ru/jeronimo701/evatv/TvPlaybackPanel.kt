@@ -2,23 +2,33 @@
 package ru.jeronimo701.evatv
 
 import android.content.Context
+import android.animation.ValueAnimator
 import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.ColorFilter
+import android.graphics.PixelFormat
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.RadialGradient
+import android.graphics.Shader
+import android.util.TypedValue
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.LayerDrawable
 import android.text.TextUtils
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.LinearInterpolator
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.LinearLayout
+import android.widget.FrameLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import java.util.Locale
@@ -118,6 +128,36 @@ class TvPlaybackPanel(
     }
     private val nowShortcut = quickShortcut("↑  Сейчас / Далее",true)
     private val recentShortcut = quickShortcut("↓  Недавние каналы",false)
+    private var archiveMode=false
+    private var archiveTouch=false
+    private val archiveCaption=text(12f).apply{
+        gravity=Gravity.CENTER
+        setTextColor(Color.WHITE)
+        setShadowLayer(dp(3).toFloat(),0f,dp(1).toFloat(),Color.BLACK)
+        ellipsize=TextUtils.TruncateAt.END
+        minHeight=captionHeight(24)
+        isFocusable=false;isClickable=false
+    }
+    private fun touchQuick(glyph:String,description:String,action:()->Unit)=text(16f).apply{
+        text=glyph;contentDescription=description
+        gravity=Gravity.CENTER;minHeight=dp(40);minWidth=dp(40)
+        isFocusable=false;isFocusableInTouchMode=false
+        setOnClickListener{action()}
+        visibility=View.GONE
+    }
+    private val archiveTouchNow=touchQuick("↑","Сейчас / Далее",onNowNext)
+    private val archiveTouchRecent=touchQuick("↓","Недавние каналы",onRecent)
+    private val archiveCaptionRail=FrameLayout(context).apply{
+        clipChildren=true
+        addView(archiveCaption,FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT,LayoutParams.WRAP_CONTENT,Gravity.LEFT or Gravity.CENTER_VERTICAL))
+    }
+    private val archiveFooter=LinearLayout(context).apply{
+        gravity=Gravity.CENTER_VERTICAL
+        addView(archiveTouchNow,LayoutParams(LayoutParams.WRAP_CONTENT,LayoutParams.WRAP_CONTENT))
+        addView(archiveCaptionRail,LayoutParams(0,LayoutParams.WRAP_CONTENT,1f))
+        addView(archiveTouchRecent,LayoutParams(LayoutParams.WRAP_CONTENT,LayoutParams.WRAP_CONTENT))
+        visibility=View.GONE
+    }
     private val elapsed = timeCapsule()
     private val total = timeCapsule()
     private val timeline = SeekBar(context).apply {
@@ -131,32 +171,257 @@ class TvPlaybackPanel(
             intArrayOf(Color.WHITE, accent),
         )
         contentDescription = "Позиция воспроизведения"
-        minimumHeight = dp(if(style==Style.DOCK)36 else 44)
+        minimumHeight = dp(if(style==Style.DOCK)ArchivePanelFocusPolicy.DOCK_TRACK_ROW_DP else 44)
         if(style==Style.DOCK) {
             setPadding(dp(6),0,dp(6),0)
         }
+        // Same rail endpoints in both focus states, including the shadow at 0/100%.
+        val edge=dp(ArchivePanelFocusPolicy.THUMB_EDGE_DP)
+        setPadding(maxOf(paddingLeft,edge),paddingTop,maxOf(paddingRight,edge),paddingBottom)
     }
-    private val seekRow = LinearLayout(context).apply {
-        gravity = Gravity.CENTER_VERTICAL
-        addView(elapsed, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        addView(timeline, LayoutParams(0, if(style==Style.DOCK)dp(38) else LayoutParams.WRAP_CONTENT, 1f))
-        addView(total, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+    private val seekBubble=text(ArchivePanelFocusPolicy.BUBBLE_SP).apply{
+        gravity=Gravity.CENTER
+        setTextColor(Color.WHITE)
+        background=glassCapsule(0xE02B302A.toInt(),0xE01D211D.toInt(),0xFFFFB660.toInt())
+        setPadding(dp(7),dp(2),dp(7),dp(2))
+        isFocusable=false;isClickable=false
+        visibility=View.INVISIBLE
+    }
+    private val bubbleRail=FrameLayout(context).apply{
+        minimumHeight=captionHeight(ArchivePanelFocusPolicy.BUBBLE_RAIL_DP)
+        clipChildren=true
+        addView(seekBubble,FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT,LayoutParams.WRAP_CONTENT,Gravity.START or Gravity.CENTER_VERTICAL))
+    }
+    private val timelineStack=LinearLayout(context).apply{
+        orientation=VERTICAL
+        addView(bubbleRail,LayoutParams(LayoutParams.MATCH_PARENT,LayoutParams.WRAP_CONTENT))
+        addView(timeline,LayoutParams(LayoutParams.MATCH_PARENT,if(style==Style.DOCK)dp(ArchivePanelFocusPolicy.DOCK_TRACK_ROW_DP) else LayoutParams.WRAP_CONTENT))
+    }
+    private val seekRow=LinearLayout(context).apply{
+        gravity=Gravity.BOTTOM
+        addView(elapsed,LayoutParams(LayoutParams.WRAP_CONTENT,LayoutParams.WRAP_CONTENT).apply{bottomMargin=dp(7)})
+        addView(timelineStack,LayoutParams(0,LayoutParams.WRAP_CONTENT,1f))
+        addView(total,LayoutParams(LayoutParams.WRAP_CONTENT,LayoutParams.WRAP_CONTENT).apply{bottomMargin=dp(7)})
+    }
+    /** Draw the neutral remainder and amber elapsed segment independently of OEM tint / clip layers. */
+    private class ArchiveTrack(private val thickness:Int,private val elapsedColor:Int,
+        private val visualChanged:(Int)->Unit):Drawable(){
+        private val paint=Paint(Paint.ANTI_ALIAS_FLAG)
+        private val track=RectF()
+        override fun getIntrinsicHeight()=thickness
+        override fun getMinimumHeight()=thickness
+        override fun onLevelChange(level:Int):Boolean {invalidateSelf();visualChanged(level);return true}
+        override fun draw(canvas:Canvas){
+            if(bounds.isEmpty)return
+            val h=minOf(thickness.toFloat(),bounds.height().toFloat())
+            val y=bounds.exactCenterY()
+            track.set(bounds.left.toFloat(),y-h/2f,bounds.right.toFloat(),y+h/2f)
+            paint.color=ArchivePanelFocusPolicy.REMAINDER_COLOR
+            canvas.drawRoundRect(track,h/2f,h/2f,paint)
+            val end=track.left+ArchivePanelFocusPolicy.elapsedWidth(track.width(),level)
+            if(end>track.left){
+                val save=canvas.save()
+                canvas.clipRect(track.left,track.top,end,track.bottom)
+                paint.color=elapsedColor
+                canvas.drawRoundRect(track,h/2f,h/2f,paint)
+                canvas.restoreToCount(save)
+            }
+        }
+        override fun setAlpha(alpha:Int){paint.alpha=alpha;invalidateSelf()}
+        override fun setColorFilter(filter:ColorFilter?){paint.colorFilter=filter;invalidateSelf()}
+        @Suppress("DEPRECATION") override fun getOpacity()=PixelFormat.TRANSLUCENT
+    }
+    /** Small capsule with painted chevrons and radial fade, no software-layer rendering. */
+    private class ArchiveFocusThumb(private val idleSize:Int,private val capsuleWidth:Int,private val capsuleHeight:Int,
+        private val haloWidth:Int,private val haloHeight:Int,private val color:Int):Drawable(){
+        private val paint=Paint(Paint.ANTI_ALIAS_FLAG)
+        private val shadow=RadialGradient(0f,0f,1f,intArrayOf(0x70000000,0x70000000,Color.TRANSPARENT),
+            floatArrayOf(0f,.72f,1f),Shader.TileMode.CLAMP)
+        private var alphaValue=255
+        private val ink=ArchivePanelFocusPolicy.chevronColor(color)
+        private val body=RectF()
+        var morph=0f
+            set(value){val next=value.coerceIn(0f,1f);if(field!=next){field=next;invalidateSelf()}}
+        override fun getIntrinsicWidth()=haloWidth
+        override fun getIntrinsicHeight()=haloHeight
+        override fun draw(canvas:Canvas){
+            if(bounds.isEmpty)return
+            val x=bounds.exactCenterX();val y=bounds.exactCenterY()
+            val w=minOf(ArchivePanelFocusPolicy.morphSize(idleSize,capsuleWidth,morph),bounds.width().toFloat())
+            val h=minOf(ArchivePanelFocusPolicy.morphSize(idleSize,capsuleHeight,morph),bounds.height().toFloat())
+            val detailAlpha=ArchivePanelFocusPolicy.morphAlpha(alphaValue,morph)
+            if(detailAlpha>0){
+                val save=canvas.save()
+                canvas.translate(x,y);canvas.scale(bounds.width()/2f,bounds.height()/2f)
+                paint.style=Paint.Style.FILL;paint.shader=shadow;paint.alpha=detailAlpha
+                canvas.drawCircle(0f,0f,1f,paint)
+                canvas.restoreToCount(save)
+            }
+            paint.shader=null;paint.color=color;paint.alpha=alphaValue
+            body.set(x-w/2f,y-h/2f,x+w/2f,y+h/2f)
+            canvas.drawRoundRect(body,h/2f,h/2f,paint)
+            // Physical left/right chevrons, independent of locale and text glyphs.
+            if(detailAlpha==0)return
+            paint.color=ink;paint.alpha=detailAlpha
+            val glyph=ArchivePanelFocusPolicy.chevronGeometry(w,h)
+            paint.strokeWidth=glyph.stroke;paint.strokeCap=Paint.Cap.ROUND
+            val dx=glyph.halfWidth;val dy=glyph.halfHeight
+            for(direction in -1..1 step 2){
+                val c=x+direction*glyph.center
+                val tip=c+direction*dx;val tail=c-direction*dx
+                canvas.drawLine(tail,y-dy,tip,y,paint)
+                canvas.drawLine(tip,y,tail,y+dy,paint)
+            }
+        }
+        override fun setAlpha(alpha:Int){alphaValue=alpha;invalidateSelf()}
+        override fun setColorFilter(filter:ColorFilter?){paint.colorFilter=filter;invalidateSelf()}
+        @Suppress("DEPRECATION") override fun getOpacity()=PixelFormat.TRANSLUCENT
+    }
+    private var lastTimelineFocus:Boolean?=null
+    private var archiveThumb:ArchiveFocusThumb?=null
+    private var thumbAnimator:ValueAnimator?=null
+    private fun morphArchiveThumb(focused:Boolean,fill:Int){
+        val target=if(focused)1f else 0f
+        val thumb=archiveThumb?:ArchiveFocusThumb(dp(ArchivePanelFocusPolicy.thumbDp(false)),
+            dp(ArchivePanelFocusPolicy.thumbDp(true)),dp(ArchivePanelFocusPolicy.thumbHeightDp(true)),
+            dp(ArchivePanelFocusPolicy.FOCUSED_HALO_WIDTH_DP),dp(ArchivePanelFocusPolicy.FOCUSED_HALO_HEIGHT_DP),fill).also{
+                archiveThumb=it;timeline.thumb=it;it.morph=target
+            }
+        thumbAnimator?.cancel();thumbAnimator=null
+        val from=thumb.morph
+        if(from==target)return
+        if(!isAttachedToWindow||(android.os.Build.VERSION.SDK_INT>=26&&!ValueAnimator.areAnimatorsEnabled())){
+            thumb.morph=target;return
+        }
+        thumbAnimator=ValueAnimator.ofFloat(from,target).apply{
+            duration=ArchivePanelFocusPolicy.morphDuration(from,target)
+            interpolator=DecelerateInterpolator()
+            addUpdateListener{thumb.morph=it.animatedValue as Float}
+            this.start()
+        }
+    }
+    private fun applyTimelineVisual(focused:Boolean){
+        if(lastTimelineFocus==focused)return
+        lastTimelineFocus=focused
+        val thickness=dp(ArchivePanelFocusPolicy.trackDp(focused))
+        val fill=ArchivePanelFocusPolicy.elapsedColor(accent)
+        timeline.progressTintList=null;timeline.progressBackgroundTintList=null;timeline.thumbTintList=null
+        timeline.progressDrawable=ArchiveTrack(thickness,fill){level->placeSeekBubbleAt(level/10000f)}
+        syncArchiveTrack()
+        morphArchiveThumb(focused,fill)
+        timeline.splitTrack=false
+        timeline.background=null
+        if(android.os.Build.VERSION.SDK_INT>=26)timeline.defaultFocusHighlightEnabled=false
+    }
+    private fun syncArchiveTrack(){
+        // Explicitly set level on replacement and on every progress change; never rely on vendor layer tinting.
+        timeline.progressDrawable?.level=ArchivePanelFocusPolicy.progressLevel(timeline.progress,timeline.max)
+    }
+    private fun fitSeekBubbleText(){
+        val desiredPx=TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP,
+            ArchivePanelFocusPolicy.BUBBLE_SP*captionScale(),resources.displayMetrics)
+        val currentPx=seekBubble.textSize
+        val available=bubbleRail.width-seekBubble.paddingLeft-seekBubble.paddingRight
+        val natural=if(currentPx>0f)seekBubble.paint.measureText(seekBubble.text.toString())*desiredPx/currentPx else 0f
+        val size=if(bubbleRail.width>0)ArchivePanelFocusPolicy.bubbleTextPx(desiredPx,natural,available)else desiredPx
+        if(kotlin.math.abs(currentPx-size)>.25f)seekBubble.setTextSize(TypedValue.COMPLEX_UNIT_PX,size)
+    }
+    private fun placeSeekBubble(){
+        fitSeekBubbleText()
+        val fraction=if(duration>0L)(timeline.progressDrawable?.level?.div(10000f)?:timeline.progress.toFloat()/timeline.max)else 0f
+        placeSeekBubbleAt(fraction)
+    }
+    private fun placeSeekBubbleAt(fraction:Float){
+        if(bubbleRail.width<=0||seekBubble.width<=0)return
+        seekBubble.translationX=ArchivePanelFocusPolicy.bubbleLeft(bubbleRail.width,seekBubble.width,
+            timeline.paddingLeft,timeline.paddingRight,fraction,timeline.layoutDirection==View.LAYOUT_DIRECTION_RTL)-seekBubble.left
+    }
+    private var visualSeekUpdate=false
+    private var manualSeekVisualUntil=0L
+    private fun setTimelineProgress(value:Int,smooth:Boolean=false):Boolean {
+        val animate=ArchivePanelFocusPolicy.smoothSeek(smooth,dragging,timeline.isShown,
+            android.os.Build.VERSION.SDK_INT<26||ValueAnimator.areAnimatorsEnabled())
+        visualSeekUpdate=animate
+        try{timeline.setProgress(value,animate)}finally{visualSeekUpdate=false}
+        return animate
+    }
+    fun animateManualSeek(targetMs:Long){
+        if(!archiveMode||duration<=0L||!timeline.isShown||dragging)return
+        val target=ArchiveTimelineRules.target(targetMs,duration)
+        displayPosition=target
+        elapsed.text=clock(target)
+        val progress=((target.toDouble()/duration)*timeline.max).roundToInt().coerceIn(0,timeline.max)
+        if(setTimelineProgress(progress,true))manualSeekVisualUntil=android.os.SystemClock.uptimeMillis()+120L
+        refreshSeekBubble()
+    }
+    private fun refreshSeekBubble(){
+        val visible=archiveMode&&duration>0L&&seekRow.visibility==View.VISIBLE&&(timeline.isFocused||dragging)
+        val wanted=if(visible)View.VISIBLE else View.INVISIBLE
+        if(seekBubble.visibility!=wanted)seekBubble.visibility=wanted
+        if(!visible)return
+        val at=remotePreview?:if(dragging)timeFor(timeline.progress)else displayPosition
+        val formatted=clock(at)
+        if(seekBubble.text.toString()!=formatted)seekBubble.text=formatted
+        placeSeekBubble()
+    }
+    private fun leftWithinPanel(view:View):Float? {
+        var current=view
+        var x=0f
+        while(current!==this){
+            x+=current.left+current.translationX
+            val parent=current.parent as? View?:return null
+            x-=parent.scrollX
+            current=parent
+        }
+        return x
+    }
+    private fun placeArchiveCaption(){
+        if(!archiveMode||archiveFooter.visibility!=View.VISIBLE||archiveCaptionRail.width<=0)return
+        val focus=findFocus()?:return
+        if(focus !is IconView&&focus!==timeline)return
+        if(focus.width<=0||archiveCaption.width<=0)return
+        val focusLeft=leftWithinPanel(focus)?:return
+        val railLeft=leftWithinPanel(archiveCaptionRail)?:return
+        val center=focusLeft+focus.width/2f-railLeft
+        archiveCaption.translationX=ArchivePanelFocusPolicy.captionLeft(archiveCaptionRail.width,archiveCaption.width,center)-archiveCaption.left
+    }
+    private fun refreshArchiveFocusCaption(){
+        val focus=findFocus()
+        val description=ArchivePanelFocusPolicy.focusedDescription(archiveMode,focus===timeline,
+            if(focus is IconView)label(focus.action)else null).orEmpty()
+        if(archiveCaption.text.toString()!=description)archiveCaption.text=description
+        placeArchiveCaption()
+        refreshSeekBubble()
     }
     private var duration = 0L
     private var dragging = false
+    private var touchCancelled = false
+    private var remotePreview:Long? = null
+    private val remoteSeek=ArchiveSeekHold()
+    private val seekRepeat=object:Runnable{
+        override fun run(){
+            if(!timelineFocused()||!isShown){cancelRemoteSeek();return}
+            val now=android.os.SystemClock.uptimeMillis()
+            val step=remoteSeek.tick(now,duration)
+            if(step.cancelled){cancelRemoteSeek();return}
+            // A held preview is already frame-driven; no per-step native progress animator.
+            step.preview?.let{showRemoteSeek(it,false)}
+            if(remoteSeek.active){
+                val delay=remoteSeek.delayUntilMotion(now)
+                if(delay>0L)postDelayed(this,delay)
+                else if(step.moving)postOnAnimation(this)
+                else postDelayed(this,ArchiveSeekHold.BOUNDARY_POLL_MS)
+            }
+        }
+    }
+    private var displayPosition = 0L
     private var playing = false
     private var cropped = false
 
     private fun hasDecorativeStroke()=PlaybackPanelEdge.outlined(style!=Style.STANDARD,presentation.outlined)
 
     private fun panelGlass(defaultTop:Int,defaultBottom:Int,defaultEdge:Int):Drawable {
-        val opacity=userOpacity
-        val (top,bottom,edge)=if(opacity==null) Triple(defaultTop,defaultBottom,defaultEdge)
-            else {
-                val alpha=(239*opacity/100) shl 24
-                val border=(64*opacity/100) shl 24
-                Triple(alpha or 0x0a0a0a,alpha or 0x0a0a0a,border or 0xB3B3A8)
-            }
+        val (top,bottom,edge)=PlaybackPanelEdge.glassColors(userOpacity,defaultTop,defaultBottom,defaultEdge)
         if(hasDecorativeStroke())return glassCapsule(top,bottom,edge).apply{cornerRadius=dp(18).toFloat()}
         // Soften the glass boundary itself, without sampling or blurring the video.
         val upper=PlaybackPanelEdge.layerAlphas(top ushr 24)
@@ -198,6 +463,12 @@ class TvPlaybackPanel(
         altTitle.textSize=30f*labelScale
         altStream.textSize=12f*labelScale
         directions.textSize=12f*labelScale
+        archiveCaption.textSize=12f*labelScale
+        archiveCaption.minHeight=captionHeight(24)
+        seekBubble.textSize=ArchivePanelFocusPolicy.BUBBLE_SP*labelScale
+        bubbleRail.minimumHeight=captionHeight(ArchivePanelFocusPolicy.BUBBLE_RAIL_DP)
+        timelineStack.forceLayout()
+        bubbleRail.forceLayout()
         streamLabel.textSize=11f*labelScale
         elapsed.textSize=13f*labelScale
         total.textSize=13f*labelScale
@@ -271,16 +542,51 @@ class TvPlaybackPanel(
                 marginStart=dp(7);marginEnd=dp(7);topMargin=dp(4)
             })
         }
+        addView(archiveFooter,LayoutParams(LayoutParams.MATCH_PARENT,LayoutParams.WRAP_CONTENT))
+        applyTimelineVisual(false)
+        bubbleRail.addOnLayoutChangeListener{_,_,_,_,_,_,_,_,_->placeSeekBubble()}
+        seekBubble.addOnLayoutChangeListener{_,_,_,_,_,_,_,_,_->placeSeekBubble()}
+        timeline.setOnFocusChangeListener{_,focused->
+            applyTimelineVisual(focused)
+            if(!focused)cancelRemoteSeek()
+            refreshArchiveFocusCaption()
+            if(!focused)post{refreshArchiveFocusCaption()}
+        }
+        timeline.setOnTouchListener{_,event->
+            when(event.actionMasked){
+                MotionEvent.ACTION_DOWN -> {manualSeekVisualUntil=0L;cancelRemoteSeek();touchCancelled=false}
+                MotionEvent.ACTION_CANCEL -> touchCancelled=true
+            }
+            false
+        }
+        timeline.setOnKeyListener{_,key,event->
+            val direction=when(key){
+                KeyEvent.KEYCODE_DPAD_LEFT -> -1
+                KeyEvent.KEYCODE_DPAD_RIGHT -> 1
+                else -> 0
+            }
+            if(direction==0||!timeline.isEnabled||duration<=0L)false else {
+                if(event.action==KeyEvent.ACTION_DOWN){
+                    beginRemoteSeek(direction,event.repeatCount>0,false)
+                } else if(event.action==KeyEvent.ACTION_UP){
+                    finishRemoteSeek(direction,event.isCanceled)
+                }
+                true
+            }
+        }
         timeline.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onStartTrackingTouch(seekBar: SeekBar) { dragging = true }
+            override fun onStartTrackingTouch(seekBar: SeekBar) { dragging = true;refreshSeekBubble() }
             override fun onStopTrackingTouch(seekBar: SeekBar) {
                 dragging = false
-                if (duration > 0) onSeek(timeFor(seekBar.progress))
+                if (!touchCancelled && timeline.isEnabled && duration > 0) onSeek(timeFor(seekBar.progress))
+                refreshSeekBubble()
             }
             override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
+                if(!visualSeekUpdate)syncArchiveTrack()
                 if (!fromUser || duration <= 0) return
                 val at = timeFor(progress)
                 elapsed.text = clock(at)
+                refreshSeekBubble()
                 if (!dragging) onSeek(at) // D-pad, keyboard or accessibility action.
             }
         })
@@ -327,6 +633,8 @@ class TvPlaybackPanel(
 
     override fun onLayout(changed:Boolean,l:Int,t:Int,r:Int,b:Int) {
         super.onLayout(changed,l,t,r,b)
+        placeSeekBubble()
+        placeArchiveCaption()
         if(style==Style.STANDARD || (style==Style.DOCK && width-paddingLeft-paddingRight<dp(520))) {
             nowShortcut.translationX=0f; recentShortcut.translationX=0f
             return
@@ -345,7 +653,7 @@ class TvPlaybackPanel(
 
     fun setDirections(label: String) {
         directions.text = label
-        directions.visibility = if(label.isBlank() || style!=Style.STANDARD) View.GONE else View.VISIBLE
+        directions.visibility = if(archiveMode||label.isBlank() || style!=Style.STANDARD) View.GONE else View.VISIBLE
     }
 
     fun reveal() {
@@ -368,7 +676,7 @@ class TvPlaybackPanel(
         includeFontPadding = false
     }
 
-    private fun timeFor(progress: Int): Long = (duration * (progress / 1000.0)).toLong().coerceIn(0L, duration)
+    private fun timeFor(progress: Int): Long = ArchiveTimelineRules.fromProgress(progress,timeline.max,duration)
 
     private fun clock(ms: Long): String {
         val sec = ms.coerceAtLeast(0L) / 1000
@@ -376,7 +684,54 @@ class TvPlaybackPanel(
         else String.format(Locale.ROOT, "%d:%02d", sec / 60, sec % 60)
     }
 
-    fun focusPrimary(): Boolean = icons.getValue(Action.PLAY_PAUSE).requestFocus()
+    private fun showRemoteSeek(at:Long,smooth:Boolean=true){
+        remotePreview=at
+        manualSeekVisualUntil=0L
+        if(duration>0L)setTimelineProgress(((at.toDouble()/duration)*timeline.max).roundToInt().coerceIn(0,timeline.max),smooth)
+        elapsed.text=clock(at)
+        refreshSeekBubble()
+    }
+    fun beginRemoteSeek(direction:Int,repeat:Boolean=false,virtual:Boolean=false):Boolean{
+        if(!timelineFocused()||duration<=0L)return false
+        val now=android.os.SystemClock.uptimeMillis()
+        val target=remoteSeek.down(direction,displayPosition,duration,now,repeat,virtual)
+        if(target!=null){
+            val delay=remoteSeek.delayUntilMotion(now)
+            showRemoteSeek(target,delay>0L)
+            removeCallbacks(seekRepeat)
+            if(delay>0L)postDelayed(seekRepeat,delay) else postOnAnimation(seekRepeat)
+        }
+        return true
+    }
+    fun finishRemoteSeek(direction:Int,cancelled:Boolean=false):Boolean{
+        val target=remoteSeek.release(direction,cancelled,android.os.SystemClock.uptimeMillis(),duration,allowBoundaryTap=true)
+        if(target!=null&&timelineFocused()&&duration>0L){
+            removeCallbacks(seekRepeat)
+            showRemoteSeek(ArchiveTimelineRules.target(target,duration),false)
+            remotePreview=null
+            onSeek(target)
+        }else if(!remoteSeek.active)cancelRemoteSeek()
+        return true
+    }
+    private fun cancelRemoteSeek(){
+        val hadPreview=remotePreview!=null
+        remoteSeek.cancel();removeCallbacks(seekRepeat);remotePreview=null
+        if(hadPreview&&duration>0L){
+            val at=displayPosition.coerceIn(0L,duration)
+            setTimelineProgress(((at.toDouble()/duration)*timeline.max).roundToInt().coerceIn(0,timeline.max))
+            elapsed.text=clock(at);refreshSeekBubble()
+        }
+    }
+    override fun onDetachedFromWindow(){
+        thumbAnimator?.cancel();thumbAnimator=null
+        archiveThumb?.morph=if(timeline.isFocused)1f else 0f
+        cancelTimelinePreview();super.onDetachedFromWindow()
+    }
+    fun timelineInteracting():Boolean=dragging||remoteSeek.active
+    fun timelineFocused():Boolean=timeline.isFocused&&timeline.isEnabled&&seekRow.visibility==View.VISIBLE
+    fun focusTimeline():Boolean=timeline.isEnabled&&seekRow.visibility==View.VISIBLE&&timeline.requestFocus()
+    fun cancelTimelinePreview(){manualSeekVisualUntil=0L;cancelRemoteSeek();dragging=false;touchCancelled=true;refreshSeekBubble()}
+    fun focusPrimary(): Boolean {cancelRemoteSeek();return icons.getValue(Action.PLAY_PAUSE).requestFocus()}
 
     fun update(
         playing: Boolean,
@@ -387,8 +742,19 @@ class TvPlaybackPanel(
         cropped: Boolean = false,
         streamInfo: String = "",
         channelTitle: String = "",
+        touchControls:Boolean=false,
     ) {
         this.playing = playing
+        archiveMode=archive;archiveTouch=touchControls
+        val legacy=if(ArchivePanelFocusPolicy.legacyHints(archive))View.VISIBLE else View.GONE
+        if(nowShortcut.visibility!=legacy)nowShortcut.visibility=legacy
+        if(recentShortcut.visibility!=legacy)recentShortcut.visibility=legacy
+        if(archive&&directions.visibility!=View.GONE)directions.visibility=View.GONE
+        val footer=if(archive)View.VISIBLE else View.GONE
+        if(archiveFooter.visibility!=footer)archiveFooter.visibility=footer
+        val touch=if(ArchivePanelFocusPolicy.touchShortcuts(archive,archiveTouch,style==Style.STANDARD))View.VISIBLE else View.GONE
+        if(archiveTouchNow.visibility!=touch)archiveTouchNow.visibility=touch
+        if(archiveTouchRecent.visibility!=touch)archiveTouchRecent.visibility=touch
         if (streamLabel.text.toString() != streamInfo) {
             streamLabel.text = streamInfo
             val showStream = streamInfo.isNotBlank()
@@ -409,6 +775,7 @@ class TvPlaybackPanel(
         duration = durationMs.coerceAtLeast(0L)
         val showTimeline = PlaybackPanelGeometry.showTimeline(archive,seekable,duration)
         val showRelative = archive && showTimeline
+        nowShortcut.text=if(showTimeline)"↑↑  Сейчас / Далее" else "↑  Сейчас / Далее"
         val alternate = style!=Style.STANDARD
         val active = findFocus()
         val visible = setOfNotNull(
@@ -429,21 +796,28 @@ class TvPlaybackPanel(
             icon.invalidate()
         }
         seekRow.visibility = if (showTimeline) View.VISIBLE else View.GONE
+        timeline.isEnabled=showTimeline
+        timeline.isFocusable=showTimeline
+        if(!showTimeline)cancelTimelinePreview()
         wireHorizontalFocus(actions.orderedIcons())
         if (showTimeline) {
             total.text = clock(duration)
             val position = positionMs.coerceIn(0L, duration)
-            // About 10 seconds per D-pad press, with at least one progress step.
-            timeline.keyProgressIncrement = ((10_000.0 / duration) * timeline.max).roundToInt().coerceIn(1, timeline.max)
-            if (!dragging) {
+            val manualVisual=android.os.SystemClock.uptimeMillis()<manualSeekVisualUntil
+            if(!manualVisual)displayPosition=position
+            // Accessibility/native fallback step; focused remote uses the exact preview model.
+            timeline.keyProgressIncrement = ((30_000.0 / duration) * timeline.max).roundToInt().coerceIn(1, timeline.max)
+            if (!dragging && remotePreview==null && !manualVisual) {
                 elapsed.text = clock(position)
-                timeline.progress = ((position.toDouble() / duration) * timeline.max).roundToInt()
+                setTimelineProgress(((position.toDouble() / duration) * timeline.max).roundToInt())
             }
         }
+        refreshArchiveFocusCaption()
     }
 
     private fun wireHorizontalFocus(ordered: List<IconView>) {
-        val chain = ordered + listOfNotNull(timeline.takeIf { seekRow.visibility == View.VISIBLE })
+        val chain = ordered
+        if(chain.isEmpty())return
         chain.forEachIndexed { i, view ->
             view.nextFocusLeftId = chain[(i + chain.size - 1) % chain.size].id
             view.nextFocusRightId = chain[(i + 1) % chain.size].id
@@ -625,6 +999,30 @@ class TvPlaybackPanel(
 
     private inner class IconView(val action: Action) : View(context) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private var clickAnimator:ValueAnimator?=null
+        private var clickScale=1f
+        private fun resetClickSpring(){
+            clickAnimator?.cancel();clickAnimator=null
+            if(clickScale!=1f){clickScale=1f;invalidate()}
+        }
+        private fun playClickSpring(){
+            clickAnimator?.cancel();clickAnimator=null
+            if(!isAttachedToWindow||(android.os.Build.VERSION.SDK_INT>=26&&!ValueAnimator.areAnimatorsEnabled())){
+                resetClickSpring();return
+            }
+            val from=clickScale
+            clickAnimator=ValueAnimator.ofFloat(0f,1f).apply{
+                duration=ArchivePanelFocusPolicy.CLICK_DURATION_MS
+                interpolator=LinearInterpolator()
+                addUpdateListener{clickScale=ArchivePanelFocusPolicy.clickScale(from,it.animatedValue as Float);invalidate()}
+                this.start()
+            }
+        }
+        override fun onVisibilityChanged(changedView:View,visibility:Int){
+            super.onVisibilityChanged(changedView,visibility)
+            if(visibility!=View.VISIBLE)resetClickSpring()
+        }
+        override fun onDetachedFromWindow(){resetClickSpring();super.onDetachedFromWindow()}
         private val path = Path()
         private val rect = RectF()
         private val raised = action == Action.PLAY_PAUSE
@@ -645,8 +1043,8 @@ class TvPlaybackPanel(
             if(android.os.Build.VERSION.SDK_INT>=26)defaultFocusHighlightEnabled=false
             isClickable = true
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
-            setOnClickListener { onAction(action) }
-            setOnFocusChangeListener { _, _ -> invalidate() }
+            setOnClickListener { playClickSpring();onAction(action) }
+            setOnFocusChangeListener { _, focused -> invalidate();refreshArchiveFocusCaption();if(!focused)post{refreshArchiveFocusCaption()} }
         }
 
         fun refreshStroke(){
@@ -667,6 +1065,9 @@ class TvPlaybackPanel(
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            // Only pixels of this control scale; view bounds, focus and touch target stay unchanged.
+            val springSave=canvas.save()
+            if(clickScale!=1f)canvas.scale(clickScale,clickScale,width/2f,height/2f)
             val focus = isFocused || isPressed
             val inset = dp(3)
             val face=if(style==Style.DOCK)PlaybackPanelGeometry.squareFace(width,height,inset)
@@ -797,6 +1198,7 @@ class TvPlaybackPanel(
                 }
             }
             canvas.restoreToCount(save)
+            canvas.restoreToCount(springSave)
         }
     }
 }

@@ -9,8 +9,8 @@ internal object GuideProbePlan {
         override fun toString():String=label // do not include private query parameters in diagnostics
     }
 
-    fun targets(square:Boolean,entered:String,active:List<String>,saved:List<List<String>>,
-                extras:List<String> = emptyList()):List<Target> {
+    fun targets(entered:String,active:List<String>,saved:List<List<String>>,
+                extras:List<String> = emptyList(),includeTeleva:Boolean=false):List<Target> {
         val result=ArrayList<Target>()
         val exact=HashSet<String>()
         fun add(label:String,raw:String,allowInvalid:Boolean=false) {
@@ -18,15 +18,12 @@ internal object GuideProbePlan {
             if(address.isNotEmpty()&&(allowInvalid||GuideHttpPolicy.checkedUri(address)!=null)&&exact.add(address))
                 result.add(Target(label,address))
         }
-        val format=if(square)"квадратные значки" else "прямоугольные значки"
-        add("EPG.One · полный · $format",if(square)"https://cdn.epg.one/epg.xml.gz" else "https://cdn.epg.one/epg2.xml.gz")
-        add("EPGX",GuideJobs.FALLBACK)
-        add("Loganet / IPTVX",GuideJobs.LOGANET)
-        for((index,option) in GuideSourceOptions.options.withIndex()){
-            if(index<6)continue
-            option.address(square)?.let {
-                val label=if(index==7)"EPG.One на сегодня" else option.label.substringBefore(" · ")
-                add(if(option.squareUrl!=null)"$label · $format" else label,it)
+        for(id in GuideSourceOptions.displayIds){
+            if(!includeTeleva&&id in GuideSourceOptions.televaIds)continue
+            when(id){
+                2 -> add("EPGX",GuideJobs.FALLBACK)
+                5 -> add("Loganet / IPTVX",GuideJobs.LOGANET)
+                else -> GuideSourceOptions.manualUrl(id)?.let { add(GuideSourceOptions.labels[id],it) }
             }
         }
         add("Свой XMLTV",entered,allowInvalid=true)

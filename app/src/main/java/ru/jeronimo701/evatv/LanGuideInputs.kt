@@ -16,6 +16,7 @@ internal object LanGuideInputs {
     }
 
     fun chooseSource(old:Int,requested:Int?,pasted:Boolean,cleared:Boolean,hasPrimary:Boolean):Int {
+        if(requested in GuideSourceOptions.televaIds)return requested!!
         if(pasted)return 4
         val chosen=requested?:old
         return if(cleared&&!hasPrimary&&chosen==4)0 else chosen

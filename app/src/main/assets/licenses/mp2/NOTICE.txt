@@ -9,7 +9,7 @@ https://ffmpeg.org/
 The FFmpeg binaries are separate, dynamically linked shared libraries:
 libavcodec.so, libavutil.so and libswresample.so. No GPL/nonfree options,
 video decoders, external codec libraries or network support were enabled.
-Only the MPEG Audio Layer II (MP2) decoder was enabled.
+Only MPEG Audio Layer II (MP2), AC-3 and E-AC-3 decoders were enabled.
 
 The complete corresponding FFmpeg source is the unmodified signed release:
 https://ffmpeg.org/releases/ffmpeg-6.1.7.tar.xz
@@ -24,7 +24,10 @@ FFmpeg itself is unmodified. Call build-mp2.sh with the unpacked source,
 the NDK directory and each intended ABI. The JNI wrapper is included here and
 is from AndroidX Media3 1.5.1, Apache License 2.0:
 https://github.com/androidx/media/tree/1.5.1/libraries/decoder_ffmpeg
-Televa narrowed the Java wrapper's codec map and renderer to MP2 only.
+Televa narrowed the Java wrapper codec map and renderer to MP2/AC-3/E-AC-3.
+Software Dolby fallback requests stereo downmix for multichannel sources; native
+platform decoding and passthrough retain priority. The modified JNI source is
+included alongside this notice. FFmpeg source remains unmodified.
 
 To use a modified compatible FFmpeg, rebuild the three FFmpeg shared libraries
 with the same Android ABI, SONAMEs and compatible exported interfaces. Replace

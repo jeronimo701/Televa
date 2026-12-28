@@ -4,27 +4,34 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GuideSourceOptionsTest {
-    @Test fun persistedLegacyChoicesRemainInTheirOriginalSlots() {
-        assertTrue(GuideSourceOptions.labels[0].startsWith("Авто"))
-        assertTrue(GuideSourceOptions.labels[1].startsWith("EPG.ONE"))
-        assertTrue(GuideSourceOptions.labels[2].startsWith("EPGX"))
-        assertTrue(GuideSourceOptions.labels[4].startsWith("Свой"))
-        assertTrue(GuideSourceOptions.labels[5].startsWith("Loganet"))
-        for(id in 0..5) assertNull(GuideSourceOptions.manualUrl(id,false))
+    @Test fun persistedIdsAndShapeMigrationStayStable() {
+        assertEquals((0..24).toSet(),GuideSourceOptions.displayIds.toSet())
+        for(id in 0..24){
+            assertEquals(id,GuideSourceOptions.choiceAt(GuideSourceOptions.displayPosition(id)))
+            assertEquals(id,GuideSourceOptions.migrateLegacyChoice(id,false))
+            assertEquals(mapOf(1 to 10,6 to 11,7 to 12)[id]?:id,GuideSourceOptions.migrateLegacyChoice(id,true))
+        }
+        for(id in listOf(0,2,3,4,5)) assertNull(GuideSourceOptions.manualUrl(id))
     }
 
-    @Test fun manualOneProfilesSwitchArtworkEndpointsInTheSameOrder() {
-        assertEquals("https://cdn.epg.one/ru2.xml.gz",GuideSourceOptions.manualUrl(6,false))
-        assertEquals("https://cdn.epg.one/ru.xml.gz",GuideSourceOptions.manualUrl(6,true))
-        assertEquals("https://cdn.epg.one/epg2.xml",GuideSourceOptions.manualUrl(7,false))
-        assertEquals("https://cdn.epg.one/epg.xml",GuideSourceOptions.manualUrl(7,true))
-        assertEquals(GuideSourceOptions.manualUrl(8,false),GuideSourceOptions.manualUrl(8,true))
-        assertEquals(GuideSourceOptions.manualUrl(9,false),GuideSourceOptions.manualUrl(9,true))
+    @Test fun explicitProfilesUseOriginAndKeepArtworkAddress() {
+        val expected=mapOf(1 to "epg2.xml.gz",10 to "epg.xml.gz",6 to "ru2.xml.gz",
+            11 to "ru.xml.gz",7 to "epg2.xml",12 to "epg.xml")
+        expected.forEach { (id,path) ->
+            assertEquals("https://epg.one/$path",GuideSourceOptions.manualUrl(id))
+            assertEquals(id,GuideSourceOptions.manualChoiceFor("https://epg.one/$path"))
+            assertEquals(id,GuideSourceOptions.manualChoiceFor("https://cdn.epg.one/$path"))
+        }
+        assertEquals("https://epg.one/epg2.xml.gz",GuideSourceOptions.automaticUrl(false))
+        assertEquals("https://epg.one/epg.xml.gz",GuideSourceOptions.automaticUrl(true))
+        assertEquals("https://gabbarit.drm-play.com/epg_lite.xml.gz",GuideSourceOptions.manualUrl(8))
+        assertEquals("https://veranzo.ru/other/epg.xml.gz",GuideSourceOptions.manualUrl(9))
     }
-
     @Test fun statusRecognizesVettedEndpointsButNotArbitraryUrls() {
-        assertEquals("AnZo",GuideJobs.kindFor(GuideSourceOptions.manualUrl(9,false)!!).publicName)
-        assertEquals("Gabbarit Lite",GuideJobs.kindFor(GuideSourceOptions.manualUrl(8,false)!!).publicName)
+        assertEquals("AnZo",GuideJobs.kindFor(GuideSourceOptions.manualUrl(9)!!).publicName)
+        assertEquals("Gabbarit Lite",GuideJobs.kindFor(GuideSourceOptions.manualUrl(8)!!).publicName)
+        assertEquals(GuideJobs.FeedKind.EPG_ONE_RU,GuideJobs.kindFor(GuideSourceOptions.manualUrl(11)!!))
+        assertEquals(GuideJobs.FeedKind.EPG_ONE_TODAY,GuideJobs.kindFor(GuideSourceOptions.manualUrl(12)!!))
         assertNull(GuideJobs.kindFor("https://veranzo.ru/other/epg.xml.gz?secret=fixture").publicName)
     }
 }
